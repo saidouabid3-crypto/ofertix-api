@@ -98,7 +98,7 @@ On Render (the host the Flutter app uses by default, `https://ofertix-api.onrend
 
 Point the Flutter app at the service with its `API_URL` setting. The fallback in the app is `https://ofertix-api.onrender.com`.
 
-Catalog import scripts live in `backend/scripts` and `backend/importers`. They are operator tools, not part of the web process. They need the same Firebase credentials and, for Amazon pages, `ZENROWS_API_KEY`.
+Catalog import scripts live in `backend/scripts` and `backend/importers`. They are operator tools, not part of the web process. They need the same Firebase credentials. Amazon import does not scrape pages. Set `IMPACT_FEED_PATH` before an Impact import. There is no default feed file.
 
 ## New endpoints
 
@@ -266,6 +266,7 @@ Jobs, all with `X-Job-Secret`:
 - `POST /api/jobs/refresh-prices?limit=50`
 - `POST /api/jobs/import-catalog`
 - `POST /api/jobs/backup-firestore` (503 until `BACKUP_GCS_BUCKET` is set)
+- `POST /api/jobs/purge-catalog` with body `{"confirm":"DELETE-ALL-PRODUCTS"}`. Backs up `products` and `marketplace_items` into `catalog_backups`, then deletes them. Prefer `python scripts/purge_catalog.py --dry-run` first.
 
 Barcode scan falls back to Open Food Facts when the code is not in the catalog. That record has no store price.
 

@@ -1,6 +1,6 @@
 import csv
-import hashlib
 import os
+import re
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -8,29 +8,41 @@ from dotenv import load_dotenv
 
 from core.firebase import db
 from utils.product_normalizer import (
-    SUPPORTED_COUNTRIES,
     clean_int,
     clean_price,
     clean_text,
-    normalize_country_list,
     normalize_product,
     stable_product_id,
 )
 
 load_dotenv()
 
-BASE_DIR = Path(__file__).resolve().parents[1]
-DEFAULT_FEED_PATH = BASE_DIR / "data" / "impact_dhgate.txt"
-
-# Override من .env إلا بغيتي:
-# IMPACT_FEED_PATH=C:/Users/HP-PROBOOK/deal_bot/backend/data/impact_dhgate.txt
-# IMPACT_IMPORT_LIMIT=200
-IMPACT_FEED_PATH = Path(os.getenv("IMPACT_FEED_PATH", str(DEFAULT_FEED_PATH)))
+# No default file. An empty IMPACT_FEED_PATH must not import the DHgate catalog.
 IMPACT_IMPORT_LIMIT = int(os.getenv("IMPACT_IMPORT_LIMIT", "200"))
 
-DEFAULT_DHGATE_COUNTRIES = [
-    "es", "ma", "dz", "fr", "pt", "it", "de", "uk", "us", "ca", "eg", "sa", "ae", "mx"
-]
+
+def configured_feed_path(feed_path: str | None = None) -> Path | None:
+    if feed_path:
+        return Path(feed_path)
+    raw = os.getenv("IMPACT_FEED_PATH", "").strip()
+    if not raw:
+        return None
+    return Path(raw)
+
+
+def feed_ship_countries(row: dict) -> list[str]:
+    """Two-letter countries the feed itself names. Never invent a market."""
+    raw = ""
+    for key in ("Ships To", "Shipping Countries", "Available Countries", "Country"):
+        raw = clean_text(row.get(key))
+        if raw:
+            break
+    codes: list[str] = []
+    for part in re.split(r"[,|;/]", raw):
+        code = clean_text(part).lower()
+        if len(code) == 2 and code.isalpha() and code not in codes:
+            codes.append(code)
+    return codes
 
 
 def extract_original_url(affiliate_url: str) -> str:
@@ -71,7 +83,7 @@ def build_impact_product(row: dict) -> dict | None:
     if not full_title or not image.startswith("http") or not affiliate_url.startswith("http") or new_price <= 0:
         return None
 
-    available_countries = normalize_country_list(DEFAULT_DHGATE_COUNTRIES, fallback="global")
+    ship_countries = feed_ship_countries(row)
 
     raw_product = {
         "sku": sku,
@@ -93,14 +105,14 @@ def build_impact_product(row: dict) -> dict | None:
         "categoryName": category_name,
         "categoryPath": category_path,
 
-        # Ofertix multi-country. DHgate marketplace دولي، لكن بثقة متوسطة.
         "countryCode": "global",
         "country": "global",
-        "availableCountries": available_countries,
-        "shipsTo": available_countries,
+        "isExplicitlyGlobal": bool(ship_countries),
+        "availableCountries": ship_countries,
+        "shipsTo": ship_countries,
         "marketType": "international",
-        "shippingConfidence": "medium",
-        "deliveryCheckStatus": "assumed_international_marketplace",
+        "shippingConfidence": "medium" if ship_countries else "low",
+        "deliveryCheckStatus": "feed_countries" if ship_countries else "ship_to_unknown",
         "pickupOnly": False,
 
         "language": clean_text(row.get("Language Locale")) or "en",
@@ -119,7 +131,15 @@ def build_impact_product(row: dict) -> dict | None:
         "lastUpdatedFromFeed": clean_text(row.get("Last Updated")),
     }
 
-    return normalize_product(raw_product)
+    product = normalize_product(raw_product)
+    # The normalizer fills every supported market when both lists are empty.
+    # Restore the feed list so Spain is not assumed.
+    product["shipsTo"] = list(ship_countries)
+    product["availableCountries"] = list(ship_countries)
+    product["isExplicitlyGlobal"] = bool(ship_countries)
+    product["countryCode"] = "global"
+    product["country"] = "global"
+    return product
 
 
 def impact_doc_id(product: dict) -> str:
@@ -146,23 +166,38 @@ def import_impact(
 ):
     from services.catalog_governance_service import GovernedImportSession
 
-    path = Path(feed_path) if feed_path else IMPACT_FEED_PATH
+    path = configured_feed_path(feed_path)
     max_items = limit or IMPACT_IMPORT_LIMIT
 
     print("Impact importer started")
-    print("Feed:", path)
+    print("Feed:", path or "(not set)")
     print("Limit:", max_items)
     print("Dry run:", dry_run)
     print("Governed:", governed)
 
+    if path is None:
+        print("Impact importer skipped: IMPACT_FEED_PATH is not set")
+        return {
+            "imported": 0,
+            "active": 0,
+            "needs_review": 0,
+            "skipped": 0,
+            "reason": "feed_not_configured",
+        }
+
     if not path.exists():
         print(f"Impact importer skipped: feed file not found: {path}")
-        print("Put the feed here: backend/data/impact_dhgate.txt")
-        return {"imported": 0, "active": 0, "needs_review": 0, "skipped": 0}
+        return {
+            "imported": 0,
+            "active": 0,
+            "needs_review": 0,
+            "skipped": 0,
+            "reason": "feed_not_found",
+        }
 
     session: GovernedImportSession | None = None
     if governed:
-        store_name = "DHgate"
+        store_name = "Impact"
         session = GovernedImportSession(
             source="impact",
             store=store_name,

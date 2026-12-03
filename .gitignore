@@ -29,3 +29,4 @@ backend/data/impact_dhgate*
 backend/data/impact_feeds/
 backend/data/import_reports/
 backend/data/import_checkpoints/
+backend/data/purge_backups/
