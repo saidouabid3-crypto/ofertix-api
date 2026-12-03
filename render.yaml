@@ -1,0 +1,187 @@
+# Render Blueprint for the Ofertix API (free web service, Frankfurt).
+# Apply from the dashboard: New > Blueprint, then fill the sync:false secrets.
+# No cron jobs: the free plan does not run them. Use POST /api/jobs/* later
+# with the generated JOB_SECRET from an external scheduler if you add one.
+
+services:
+  - type: web
+    name: ofertix-api
+    runtime: python
+    plan: free
+    region: frankfurt
+    branch: master
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    # /health/ready returns HTTP 200 even when Firebase is absent (status "degraded").
+    # Render treats any 2xx as healthy, so the first deploy is not blocked.
+    healthCheckPath: /health/ready
+    autoDeploy: true
+    autoDeployTrigger: commit
+    envVars:
+      # CI installs Python 3.11. runtime.txt pins 3.11.9. Render requires a full version.
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: API_TITLE
+        value: Ofertix API
+      - key: API_VERSION
+        value: 7.2.0-elite
+      - key: ENABLE_API_DOCS
+        value: "true"
+      - key: STRICT_ROUTE_IMPORTS
+        value: "false"
+      - key: CORS_ALLOW_ORIGINS
+        value: "*"
+      - key: CORS_ALLOW_CREDENTIALS
+        value: "false"
+
+      # Missing credentials must not crash the process. Paste FIREBASE_CREDENTIALS_JSON
+      # in the dashboard and the Admin SDK loads it on the next boot.
+      - key: FIREBASE_REQUIRED
+        value: "false"
+
+      # In-process schedulers stay off. The free web service has no cron.
+      - key: ENABLE_PRODUCT_SYNC_WORKER
+        value: "false"
+      - key: PRODUCT_SYNC_INTERVAL_HOURS
+        value: "12"
+      - key: SYNC_PRODUCT_BATCH_LIMIT
+        value: "250"
+      - key: PRICE_DROP_ALERT_PCT
+        value: "8"
+      - key: ENABLE_PRICE_ALERT_SCHEDULER
+        value: "false"
+      - key: PRICE_ALERT_CHECK_INTERVAL_HOURS
+        value: "4"
+      - key: ENABLE_PRICE_REFRESH_SCHEDULER
+        value: "false"
+      - key: PRICE_REFRESH_INTERVAL_HOURS
+        value: "6"
+      - key: PRICE_STALE_DAYS
+        value: "7"
+      - key: ENABLE_CATALOG_IMPORT_SCHEDULER
+        value: "false"
+      - key: CATALOG_IMPORT_INTERVAL_HOURS
+        value: "24"
+      - key: CATALOG_SCAN_LIMIT
+        value: "2000"
+      - key: IMPACT_IMPORT_LIMIT
+        value: "200"
+
+      - key: DEFAULT_LOCALE
+        value: es
+      - key: DEFAULT_COUNTRY
+        value: ES
+      - key: DEFAULT_CURRENCY
+        value: EUR
+
+      - key: AI_PROVIDER
+        value: groq
+      - key: AI_FALLBACK_PROVIDER
+        value: openai
+      - key: AI_PREMIUM_PROVIDER
+        value: openai
+      - key: AI_VISION_PROVIDER
+        value: gemini
+      - key: AI_FREE_DAILY_LIMIT
+        value: "20"
+      - key: AI_HTTP_TIMEOUT_SECONDS
+        value: "40"
+      - key: AI_MAX_RETRIES
+        value: "2"
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: OPENROUTER_MODEL
+        value: openai/gpt-4o-mini
+      - key: OPENROUTER_SITE_URL
+        value: https://ofertix.app
+      - key: OPENROUTER_APP_NAME
+        value: Ofertix
+      - key: GEMINI_MODEL
+        value: gemini-1.5-flash
+      - key: SENTRY_TRACES_SAMPLE_RATE
+        value: "0"
+
+      - key: GOOGLE_PLAY_PACKAGE_NAME
+        value: com.ofertix.app
+      - key: APPLE_BUNDLE_ID
+        value: com.ofertix.app
+      - key: ENABLE_MYSTERY_BOX_REWARDS
+        value: "false"
+      - key: CASHBACK_ENABLED
+        value: "false"
+      - key: ZENROWS_RUN
+        value: "false"
+
+      # Render fills this once. Job routes stay 503 until it exists.
+      - key: JOB_SECRET
+        generateValue: true
+
+      # Secrets and owner-supplied values. Leave blank until you have them.
+      # Do not set FIREBASE_KEY_PATH to an empty string: the app would treat
+      # the working directory as a credential file and fail to boot.
+      - key: FIREBASE_CREDENTIALS_JSON
+        sync: false
+      - key: FIREBASE_CREDENTIALS
+        sync: false
+      - key: OFERTIX_ADMIN_EMAILS
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+      - key: BACKUP_GCS_BUCKET
+        sync: false
+      - key: GOOGLE_PLAY_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: APPLE_SHARED_SECRET
+        sync: false
+      - key: AMAZON_TAG
+        sync: false
+      - key: AMAZON_ACCESS_KEY
+        sync: false
+      - key: AMAZON_SECRET_KEY
+        sync: false
+      - key: AMAZON_PARTNER_TAG
+        sync: false
+      - key: ALIEXPRESS_TRACKING_ID
+        sync: false
+      - key: ALIEXPRESS_APP_KEY
+        sync: false
+      - key: ALIEXPRESS_APP_SECRET
+        sync: false
+      - key: AFFILIATE_SUBID
+        sync: false
+      - key: ONESIGNAL_APP_ID
+        sync: false
+      - key: ONESIGNAL_REST_API_KEY
+        sync: false
+      - key: IMPACT_FEED_PATH
+        sync: false
+      - key: ZENROWS_API_KEY
+        sync: false
+      - key: CASHBACK_PROVIDER
+        sync: false
+      - key: FIREBASE_PROJECT_ID
+        sync: false
