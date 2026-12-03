@@ -17,6 +17,7 @@ import asyncio
 import logging
 import os
 import random
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, TypeVar
@@ -24,6 +25,168 @@ from typing import Any, Awaitable, Callable, TypeVar
 import httpx
 
 logger = logging.getLogger("ofertix.llm")
+
+# httpx logs the full request URL at INFO. Gemini used to put the API key in
+# that URL, and the process runs with uvicorn --log-level debug, so the key
+# was written to Render logs. Keep client libraries quiet.
+def configure_http_logging() -> None:
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+configure_http_logging()
+
+# Safe defaults. Groq's free/developer tier stopped serving the Llama 3.1 and
+# 3.3 ids on 2026-08-16; llama-3.1-8b-instant is still the acceptable fast
+# override. Gemini 1.5 Flash is shut down. gemini-2.5-flash is the default,
+# but generateContent returns 404 for projects that never used a 2.5 model.
+SAFE_DEFAULT_MODELS: dict[str, str] = {
+    "groq": "llama-3.3-70b-versatile",
+    "openai": "gpt-4o-mini",
+    "gemini": "gemini-2.5-flash",
+    "openrouter": "openai/gpt-4o-mini",
+}
+
+# One retry target when the safe default itself returns 404 / model_not_found.
+# These are the ids those vendors currently serve to a free/new project.
+LIVE_FALLBACK_MODELS: dict[str, str] = {
+    "groq": "openai/gpt-oss-120b",
+    "gemini": "gemini-3.5-flash-lite",
+}
+LIVE_FAST_FALLBACK_MODELS: dict[str, str] = {
+    "groq": "openai/gpt-oss-20b",
+}
+
+# Retired together on Groq's free/developer tier (2026-08-16). Retrying one
+# with the other still returns 404, so the single retry uses the replacement.
+GROQ_RETIRED_REPLACEMENTS: dict[str, str] = {
+    "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
+    "llama-3.1-70b-versatile": "openai/gpt-oss-120b",
+    "llama3-70b-8192": "openai/gpt-oss-120b",
+    "llama-3.1-8b-instant": "openai/gpt-oss-20b",
+    "llama3-8b-8192": "openai/gpt-oss-20b",
+}
+# generateContent 404s for projects that never used a Gemini 2.5 model.
+GEMINI_RESTRICTED_MODELS = frozenset(
+    {"gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"}
+)
+
+_ROLE_ENV_SUFFIX = {
+    "fast": "FAST",
+    "premium": "PREMIUM",
+    "vision": "VISION",
+}
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)([?&]key=)[^&\s\"']+"),
+    re.compile(r"(?i)(x-goog-api-key[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+"),
+    re.compile(r"(?i)(bearer\s+)\S+"),
+    re.compile(r"(?i)((?:api[_-]?key|token)[\"']?\s*[:=]\s*[\"']?)[^\"'\s,}]+"),
+    re.compile(r'(?i)("(api[_-]?key|key|token|access_token)"\s*:\s*")[^"]+'),
+)
+
+
+def clean_env_value(value: str | None) -> str:
+    """Strip whitespace, a BOM, and surrounding quotes from an env value."""
+    if value is None:
+        return ""
+    text = value.replace("\ufeff", "").strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        text = text[1:-1].strip()
+    return text.strip("'\"").strip()
+
+
+def canonical_role(role: str | None) -> str:
+    name = (role or "fast").lower().strip()
+    if name in {"premium", "deep", "analysis", "ask_before_buying"}:
+        return "premium"
+    if name in {"vision", "image", "multimodal", "visual_search", "scan"}:
+        return "vision"
+    return "fast"
+
+
+def resolve_model(provider: str, role: str | None = None) -> str:
+    """Model id for one provider.
+
+    Role overrides are optional and win over the provider model:
+    ``GROQ_FAST_MODEL``, ``GROQ_PREMIUM_MODEL``, ``GROQ_VISION_MODEL``, and the
+    same shape for ``GEMINI``, ``OPENAI``, and ``OPENROUTER``. Otherwise the
+    provider model env is used (``GROQ_MODEL``, ``GEMINI_MODEL``, ...).
+    There is no older model env name in this repo; keys and models are the
+    names above plus the ``*_API_KEY`` values.
+    """
+    provider_name = (provider or "").lower().strip()
+    prefix = provider_name.upper()
+    names: list[str] = []
+    if role:
+        suffix = _ROLE_ENV_SUFFIX[canonical_role(role)]
+        names.append(f"{prefix}_{suffix}_MODEL")
+    names.append(f"{prefix}_MODEL")
+    for env_name in names:
+        cleaned = clean_env_value(os.getenv(env_name))
+        if cleaned:
+            return cleaned
+    return SAFE_DEFAULT_MODELS.get(provider_name, SAFE_DEFAULT_MODELS["groq"])
+
+
+def fallback_model(provider: str, role: str | None, failed_model: str) -> str | None:
+    """One replacement model after 404 / model_not_found.
+
+    A configured id that is not the provider's safe default retries that
+    default (Groq ``llama-3.3-70b-versatile``, Gemini ``gemini-2.5-flash``).
+    If the id that failed is already that default, or it is a Groq Llama id
+    retired on the same day, retry the model the vendor still serves. Fast
+    Groq uses ``openai/gpt-oss-20b``; other Groq roles use ``openai/gpt-oss-120b``.
+    """
+    provider_name = (provider or "").lower().strip()
+    failed = (failed_model or "").strip()
+    role_name = canonical_role(role)
+    if provider_name == "groq" and failed in GROQ_RETIRED_REPLACEMENTS:
+        if role_name == "fast":
+            return LIVE_FAST_FALLBACK_MODELS["groq"]
+        return GROQ_RETIRED_REPLACEMENTS[failed]
+    if provider_name == "gemini" and failed in GEMINI_RESTRICTED_MODELS:
+        return LIVE_FALLBACK_MODELS["gemini"]
+    safe = SAFE_DEFAULT_MODELS.get(provider_name)
+    if safe and failed != safe:
+        return safe
+    if role_name == "fast":
+        live = LIVE_FAST_FALLBACK_MODELS.get(provider_name) or LIVE_FALLBACK_MODELS.get(provider_name)
+    else:
+        live = LIVE_FALLBACK_MODELS.get(provider_name)
+    if live and live != failed:
+        return live
+    return None
+
+
+def _with_provider_prefix(provider: str, message: str) -> str:
+    prefix = f"{provider}: "
+    if message.startswith(prefix):
+        return message
+    return f"{prefix}{message}"
+
+
+def redact_secrets(text: str, secrets: tuple[str, ...] = ()) -> str:
+    redacted = text or ""
+    for secret in secrets:
+        if secret and len(secret) >= 6:
+            redacted = redacted.replace(secret, "[redacted]")
+    for pattern in _SECRET_PATTERNS:
+        redacted = pattern.sub(lambda match: f"{match.group(1)}[redacted]", redacted)
+    return redacted
+
+
+def truncate_provider_error(text: str, *, secrets: tuple[str, ...] = (), limit: int = 300) -> str:
+    flattened = redact_secrets(text, secrets).replace("\r", " ").replace("\n", " ").strip()
+    return flattened[:limit]
+
+
+def is_missing_model(status_code: int, body: str) -> bool:
+    if status_code == 404:
+        return True
+    lowered = (body or "").lower()
+    return "model_not_found" in lowered or "model not found" in lowered
+
 
 T = TypeVar("T")
 
@@ -47,11 +210,13 @@ class LLMTransportError(RuntimeError):
         code: str = "LLM_TRANSPORT_ERROR",
         providers: list[str] | None = None,
         role: str | None = None,
+        retryable: bool = True,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.providers = providers or []
         self.role = role
+        self.retryable = retryable
 
 
 class LLMProvider(ABC):
@@ -59,14 +224,80 @@ class LLMProvider(ABC):
 
     name: str = "base"
 
-    def __init__(self, *, model: str, timeout_seconds: float) -> None:
-        self.model = model
+    def __init__(self, *, model: str, timeout_seconds: float, role: str = "fast") -> None:
+        cleaned = clean_env_value(model)
+        self.model = cleaned or SAFE_DEFAULT_MODELS.get(self.name, cleaned)
+        self.role = canonical_role(role)
         self.timeout = httpx.Timeout(timeout_seconds)
+        self._model_fallback_used = False
 
     @property
     @abstractmethod
     def api_key(self) -> str:
         """The provider API key (empty string when unconfigured)."""
+
+    def _payload_for_model(self, body: dict[str, Any]) -> dict[str, Any]:
+        """OpenAI-compatible bodies carry the model. Gemini puts it in the URL."""
+        if self.name == "gemini":
+            return body
+        payload = {**body, "model": self.model}
+        if self.name == "groq" and "gpt-oss" in self.model:
+            # GPT-OSS spends completion tokens on reasoning. Low effort keeps
+            # JSON answers inside the caller's max_tokens budget.
+            payload.setdefault("reasoning_effort", "low")
+        return payload
+
+    def _log_http_failure(self, response: httpx.Response) -> str:
+        detail = truncate_provider_error(response.text, secrets=(self.api_key,))
+        logger.warning(
+            "LLM provider %s failed status=%s model=%s body=%s",
+            self.name,
+            response.status_code,
+            self.model,
+            detail,
+        )
+        return detail
+
+    async def _post_json(self, body: dict[str, Any]) -> dict[str, Any]:
+        """POST one completion. On 404 / model_not_found, retry once with a fallback model."""
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    self._endpoint(),
+                    headers=self._headers(),
+                    json=self._payload_for_model(body),
+                )
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "LLM provider %s request error model=%s error=%s",
+                self.name,
+                self.model,
+                type(exc).__name__,
+            )
+            raise LLMTransportError(f"{self.name}: request failed", retryable=True) from exc
+
+        if response.status_code < 400:
+            return response.json()
+
+        self._log_http_failure(response)
+        missing = is_missing_model(response.status_code, response.text)
+        if missing and not self._model_fallback_used:
+            replacement = fallback_model(self.name, self.role, self.model)
+            if replacement and replacement != self.model:
+                logger.warning(
+                    "LLM provider %s model %s was not found; retrying once with %s",
+                    self.name,
+                    self.model,
+                    replacement,
+                )
+                self.model = replacement
+                self._model_fallback_used = True
+                return await self._post_json(body)
+
+        raise LLMTransportError(
+            f"{self.name}: request failed ({response.status_code})",
+            retryable=response.status_code == 429 or response.status_code >= 500,
+        )
 
     @property
     def is_configured(self) -> bool:
@@ -110,19 +341,7 @@ class LLMProvider(ABC):
                 },
             ],
         }
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(
-                    self._endpoint(), headers=self._headers(), json=body
-                )
-                response.raise_for_status()
-                data = response.json()
-        except httpx.HTTPStatusError as exc:
-            raise LLMTransportError(
-                f"{self.name}: visual request failed ({exc.response.status_code})"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise LLMTransportError(f"{self.name}: visual request failed") from exc
+        data = await self._post_json(body)
 
         try:
             return str(data["choices"][0]["message"]["content"])
@@ -147,12 +366,7 @@ class LLMProvider(ABC):
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(
-                self._endpoint(), headers=self._headers(), json=body
-            )
-            response.raise_for_status()
-            data = response.json()
+        data = await self._post_json(body)
 
         try:
             return str(data["choices"][0]["message"]["content"])
@@ -171,7 +385,7 @@ class OpenAIProvider(LLMProvider):
 
     @property
     def api_key(self) -> str:
-        return os.getenv("OPENAI_API_KEY", "")
+        return clean_env_value(os.getenv("OPENAI_API_KEY"))
 
     def _endpoint(self) -> str:
         return "https://api.openai.com/v1/chat/completions"
@@ -195,7 +409,7 @@ class OpenRouterProvider(LLMProvider):
 
     @property
     def api_key(self) -> str:
-        return os.getenv("OPENROUTER_API_KEY", "")
+        return clean_env_value(os.getenv("OPENROUTER_API_KEY"))
 
     def _endpoint(self) -> str:
         return "https://openrouter.ai/api/v1/chat/completions"
@@ -217,7 +431,7 @@ class GroqProvider(LLMProvider):
 
     @property
     def api_key(self) -> str:
-        return os.getenv("GROQ_API_KEY", "")
+        return clean_env_value(os.getenv("GROQ_API_KEY"))
 
     def _endpoint(self) -> str:
         return "https://api.groq.com/openai/v1/chat/completions"
@@ -257,19 +471,7 @@ class GeminiProvider(LLMProvider):
                 "responseMimeType": "application/json",
             },
         }
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(
-                    self._endpoint(), headers=self._headers(), json=body
-                )
-                response.raise_for_status()
-                data = response.json()
-        except httpx.HTTPStatusError as exc:
-            raise LLMTransportError(
-                f"{self.name}: visual request failed ({exc.response.status_code})"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise LLMTransportError(f"{self.name}: visual request failed") from exc
+        data = await self._post_json(body)
 
         try:
             return str(data["candidates"][0]["content"]["parts"][0]["text"])
@@ -278,16 +480,20 @@ class GeminiProvider(LLMProvider):
 
     @property
     def api_key(self) -> str:
-        return os.getenv("GEMINI_API_KEY", "")
+        return clean_env_value(os.getenv("GEMINI_API_KEY"))
 
     def _endpoint(self) -> str:
+        # The key stays in the header. A query param is copied into httpx logs.
         return (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{self.model}:generateContent"
         )
 
     def _headers(self) -> dict[str, str]:
-        return {"Content-Type": "application/json"}
+        return {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
 
     async def complete(
         self,
@@ -318,12 +524,7 @@ class GeminiProvider(LLMProvider):
             "generationConfig": generation_config,
         }
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(
-                self._endpoint(), headers=self._headers(), json=body
-            )
-            response.raise_for_status()
-            data = response.json()
+        data = await self._post_json(body)
 
         try:
             return str(data["candidates"][0]["content"]["parts"][0]["text"])
@@ -344,29 +545,23 @@ class LLMTransport:
 
     # --- provider resolution ---------------------------------------------
 
-    def _provider(self, provider_name: str | None = None) -> LLMProvider:
-        """Build a provider strategy for a normalized provider name."""
+    def _provider(self, provider_name: str | None = None, *, role: str | None = None) -> LLMProvider:
+        """Build a provider strategy for a normalized provider name and role."""
         choice = self._normalize_provider(provider_name or self.default_provider_name)
+        model = resolve_model(choice, role)
+        kwargs = {
+            "model": model,
+            "timeout_seconds": self._timeout,
+            "role": canonical_role(role) if role else "fast",
+        }
 
         if choice == "openrouter":
-            return OpenRouterProvider(
-                model=os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini"),
-                timeout_seconds=self._timeout,
-            )
+            return OpenRouterProvider(**kwargs)
         if choice == "groq":
-            return GroqProvider(
-                model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
-                timeout_seconds=self._timeout,
-            )
+            return GroqProvider(**kwargs)
         if choice == "gemini":
-            return GeminiProvider(
-                model=os.getenv("GEMINI_MODEL", "gemini-1.5-flash"),
-                timeout_seconds=self._timeout,
-            )
-        return OpenAIProvider(
-            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-            timeout_seconds=self._timeout,
-        )
+            return GeminiProvider(**kwargs)
+        return OpenAIProvider(**kwargs)
 
     @property
     def default_provider_name(self) -> str:
@@ -446,7 +641,7 @@ class LLMTransport:
             if normalized in seen or normalized not in self._SUPPORTED_PROVIDERS:
                 continue
             seen.add(normalized)
-            provider = self._provider(normalized)
+            provider = self._provider(normalized, role="vision")
             if provider.is_configured and provider.supports_vision():
                 providers.append(provider)
         return providers
@@ -480,8 +675,9 @@ class LLMTransport:
                 )
                 return LLMCompletion(content=content, provider=provider.name, model=provider.model)
             except LLMTransportError as exc:
-                errors.append(str(exc))
-                logger.warning("Vision provider %s failed: %s", provider.name, exc)
+                safe_error = redact_secrets(str(exc), (provider.api_key,))
+                errors.append(_with_provider_prefix(provider.name, safe_error))
+                logger.warning("Vision provider %s failed: %s", provider.name, safe_error)
         raise LLMTransportError(
             "All vision providers failed",
             code="AI_PROVIDER_FAILED",
@@ -647,7 +843,7 @@ class LLMTransport:
         configured_seen = False
 
         for provider_name in provider_names:
-            provider = self._provider(provider_name)
+            provider = self._provider(provider_name, role=provider_role)
             if not provider.is_configured:
                 errors.append(f"{provider.name}: API key is not configured")
                 continue
@@ -670,12 +866,13 @@ class LLMTransport:
                     model=provider.model,
                 )
             except LLMTransportError as exc:
-                errors.append(f"{provider.name}: {exc}")
+                safe_error = redact_secrets(str(exc), (provider.api_key,))
+                errors.append(_with_provider_prefix(provider.name, safe_error))
                 logger.warning(
                     "LLM provider %s failed for role %s; trying fallback if any: %s",
                     provider.name,
                     provider_role or "fast",
-                    exc,
+                    safe_error,
                 )
 
         role = provider_role or "fast"
@@ -734,12 +931,19 @@ class LLMTransport:
         for attempt in range(max(1, attempts)):
             try:
                 return await operation()
+            except LLMTransportError as exc:
+                last_error = exc
+                if not exc.retryable or attempt == attempts - 1:
+                    break
+                await asyncio.sleep(base_delay * (2**attempt) + random.uniform(0, 0.25))
             except Exception as exc:  # noqa: BLE001 - re-raised as typed error below
                 last_error = exc
                 if attempt == attempts - 1:
                     break
                 await asyncio.sleep(base_delay * (2**attempt) + random.uniform(0, 0.25))
-        raise LLMTransportError(str(last_error)) from last_error
+        if isinstance(last_error, LLMTransportError):
+            raise last_error
+        raise LLMTransportError(redact_secrets(str(last_error))) from last_error
 
 
 # Process-wide singleton.

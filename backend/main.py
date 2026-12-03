@@ -27,12 +27,18 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# httpx logs request URLs at INFO, including query strings. The Gemini key
+# must never appear there. uvicorn --log-level debug would otherwise emit them.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger("ofertix")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     logger.info("Ofertix API starting")
     if "*" in origins:
         logger.warning(
