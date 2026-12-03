@@ -7,6 +7,7 @@ from typing import Any, Optional
 from core.locale_context import get_locale
 from services.llm_transport import LLMTransportError, llm_transport
 from services.locale_prompt_engine import locale_prompt_engine
+from services.reply_language import resolve_reply_language
 
 logger = logging.getLogger("ofertix.ai.search")
 
@@ -35,12 +36,17 @@ class AIService:
             return self._empty()
 
         locale = get_locale().merged_with(
-            language=language,
             country=country_code,
             currency=currency,
-            allow_auto=True,
         )
-        system_prompt = locale_prompt_engine.build_ai_search_system_prompt(locale)
+        reply_language = resolve_reply_language(
+            {"message": clean_query, "language": language},
+            get_locale(),
+        )
+        system_prompt = locale_prompt_engine.build_ai_search_system_prompt(
+            locale,
+            reply_language=reply_language,
+        )
 
         user_content = json.dumps(
             {

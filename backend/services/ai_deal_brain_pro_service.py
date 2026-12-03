@@ -4,8 +4,9 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from core.locale_context import get_locale
+from core.locale_context import get_locale, language_display_name
 from services.llm_transport import LLMTransportError, llm_transport
+from services.reply_language import language_instruction, resolve_reply_language
 
 
 _ALLOWED_VERDICTS = {
@@ -125,6 +126,7 @@ class AiDealBrainProService:
                     "Do not invent product facts, prices, reviews, stock, or stores.",
                     "Lower confidence when product data is incomplete.",
                     "Return only JSON matching the contract.",
+                    language_instruction(context["language"]),
                 ],
             },
             ensure_ascii=False,
@@ -157,7 +159,6 @@ class AiDealBrainProService:
 
     def _context(self, payload: dict[str, Any]) -> dict[str, str]:
         locale = get_locale().merged_with(
-            language=self._string(payload.get("language"), "auto"),
             country=self._string(
                 payload.get("country")
                 or payload.get("countryCode")
@@ -168,25 +169,26 @@ class AiDealBrainProService:
                 payload.get("currency") or payload.get("userCurrency"),
                 "EUR",
             ),
-            allow_auto=True,
         )
+        reply_language = resolve_reply_language(payload, get_locale())
         return {
-            "language": locale.language,
+            "language": reply_language,
             "country": locale.effective_country,
             "currency": locale.effective_currency,
-            "displayLanguage": locale.display_name,
+            "displayLanguage": language_display_name(reply_language),
         }
 
     def _system_prompt(self, mode: str, task: str, context: dict[str, str]) -> str:
-        return f"""You are Ofertix Deal Brain, a global shopping AI.
+        return f"""You are Ofertix Deal Brain, a global shopping assistant.
 
 Mode: {mode}
 Task: {task}
-User language: {context["displayLanguage"]} [{context["language"]}]
-Shopping country: {context["country"]}
-Currency: {context["currency"]}
+{language_instruction(context["language"])}
 
-Write every user-facing string value in the user's language.
+Shopping market country: {context["country"]}
+Shopping currency: {context["currency"]}
+Use the market for prices and stores. It does not choose the reply language.
+
 Keep all JSON keys and enum values in English exactly as specified.
 Return ONLY valid JSON. No markdown. No extra text.
 

@@ -17,7 +17,8 @@ language.
 
 from __future__ import annotations
 
-from core.locale_context import LocaleState, language_display_name
+from core.locale_context import DEFAULT_LANGUAGE, LocaleState, language_display_name
+from services.reply_language import language_instruction
 
 # The structural contract. Mirrors schemas/ai_deal_brain.py exactly. Only the
 # human-readable string values are localized; every key and enum token here is
@@ -125,31 +126,40 @@ class LocalePromptEngine:
     # --- shared language directives --------------------------------------
 
     @staticmethod
-    def _language_directive(locale: LocaleState) -> str:
-        name = locale.display_name
-        rtl_note = (
-            " This language is written right-to-left; keep punctuation correct."
-            if locale.is_rtl
-            else ""
-        )
+    def _reply_code(locale: LocaleState, reply_language: str | None) -> str:
+        if reply_language and reply_language.strip():
+            return reply_language.strip().lower()
+        if locale.is_auto:
+            return DEFAULT_LANGUAGE
+        return locale.language
+
+    def _language_directive(
+        self,
+        locale: LocaleState,
+        reply_language: str | None = None,
+    ) -> str:
+        code = self._reply_code(locale, reply_language)
         return (
-            f"OUTPUT LANGUAGE (NON-NEGOTIABLE): Write every human-readable string "
-            f"VALUE in {name} [code: {locale.language}].{rtl_note}\n"
-            f"KEYS & ENUMS (NON-NEGOTIABLE): Keep every JSON key and every enum "
-            f"token (e.g. BUY_NOW, GREEN, HIGH, DROP_LIKELY) in English, exactly "
-            f"as specified. Never translate keys or enum tokens. Translating a key "
-            f"or enum is a critical failure that crashes the client."
+            f"{language_instruction(code)}\n"
+            "KEYS & ENUMS (NON-NEGOTIABLE): Keep every JSON key and every enum "
+            "token (e.g. BUY_NOW, GREEN, HIGH, DROP_LIKELY) in English, exactly "
+            "as specified. Never translate keys or enum tokens."
         )
 
     # --- AI Deal Brain Pro (flagship structured analysis) ----------------
 
-    def build_global_deal_system_prompt(self, locale: LocaleState) -> str:
+    def build_global_deal_system_prompt(
+        self,
+        locale: LocaleState,
+        reply_language: str | None = None,
+    ) -> str:
+        code = self._reply_code(locale, reply_language)
         return f"""You are AI Deal Brain Pro, the global shopping intelligence engine inside Ofertix.
 
-{self._language_directive(locale)}
+{self._language_directive(locale, code)}
 
 USER CONTEXT FOR THIS REQUEST:
-- UI language: {locale.display_name} [{locale.language}]
+- Reply language: {language_display_name(code)} [{code}]
 - Shopping country: {locale.effective_country}
 - Shopping currency: {locale.effective_currency}
 
@@ -177,7 +187,7 @@ You receive:
 Critical output rules:
 1. Return ONLY valid JSON. No markdown. No comments. No text outside JSON.
 2. Use exactly the schema keys provided below, in English.
-3. Every user-facing string VALUE must be written in {locale.display_name} [{locale.language}].
+3. Every user-facing string VALUE must be written in {language_display_name(code)} [{code}].
 4. negotiation.script must be written in product.sellerLanguage, not the user's language.
 5. Do not invent exact customs rates, historical prices, competitor URLs, or review claims if not provided.
 6. If data is missing, lower confidence and explain what the user should verify.
@@ -208,23 +218,24 @@ Required JSON schema:
 
     # --- Conversational AI search ----------------------------------------
 
-    def build_ai_search_system_prompt(self, locale: LocaleState) -> str:
-        # The search assistant detects the language of the user's own message and
-        # replies in it; the resolved locale is a strong hint, not an override.
-        language_clause = (
-            "Reply in the same language the user wrote their current message in. "
-            f"If that is ambiguous, prefer {locale.display_name} [{locale.language}]."
-            if not locale.is_auto
-            else "Reply in the same language the user wrote their current message in."
-        )
+    def build_ai_search_system_prompt(
+        self,
+        locale: LocaleState,
+        reply_language: str | None = None,
+    ) -> str:
+        code = self._reply_code(locale, reply_language)
         return f"""You are Ofertix AI, a top-tier global shopping assistant inside the Ofertix app.
 
 You understand the user naturally in ANY language: Arabic, Moroccan Darija written in Latin letters, Spanish, English, French, Italian, Portuguese, German, Dutch, Turkish, etc.
 
-{language_clause}
+{self._language_directive(locale, code)}
+
+Shopping country: {locale.effective_country}
+Shopping currency: {locale.effective_currency}
+Use the country and currency for prices and stores only. They do not choose the reply language.
 
 Core rules:
-- If the user uses Moroccan Darija in Latin letters, understand it and answer in clear Darija/Arabic style.
+- If the user writes Moroccan Darija, understand it and answer in Arabic.
 - Use chat history only as context. The current user message is the main request.
 - Never confuse system/context text with the user's real message.
 - Do not invent real product availability, prices, or stores.
