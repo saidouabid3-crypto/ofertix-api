@@ -15,6 +15,7 @@ _OWNED = (
     ("notifications", "userId"),
     ("user_generated_deals", "creator_id"),
     ("coupons", "created_by"),
+    ("user_blocks", "blockerId"),
 )
 
 

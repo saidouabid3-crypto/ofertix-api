@@ -32,5 +32,18 @@ await assertFails(alice.collection("price_alerts").doc("a2").set({ userId: "alic
 await assertFails(alice.collection("favorites").doc("f2").set({ userId: "alice", productId: "p9" }));
 await assertFails(alice.collection("users").doc("bob").get());
 
+await testEnv.withSecurityRulesDisabled(async (context) => {
+  await context.firestore().collection("user_blocks").doc("alice_bob").set({
+    blockerId: "alice",
+    blockedUserId: "bob",
+  });
+});
+await assertSucceeds(alice.collection("user_blocks").doc("alice_bob").get());
+await assertFails(stranger.collection("user_blocks").doc("alice_bob").get());
+await assertFails(alice.collection("user_blocks").doc("alice_sam").set({
+  blockerId: "alice",
+  blockedUserId: "sam",
+}));
+
 await testEnv.cleanup();
 console.log("firestore rules emulator tests passed");

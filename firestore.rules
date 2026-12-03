@@ -59,6 +59,11 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    match /user_blocks/{id} {
+      allow read: if signedIn() && resource.data.blockerId == request.auth.uid;
+      allow write: if false;
+    }
+
     match /notifications/{id} {
       allow read: if ownsRow();
       allow update: if ownsRow()

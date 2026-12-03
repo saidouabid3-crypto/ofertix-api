@@ -3,7 +3,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 
-from core.auth import require_active_user, require_user
+from core.auth import optional_user, require_active_user, require_user
 from core.public_rate_limit import enforce_public_rate_limit
 from schemas.smart_reel_schema import (
     SmartReelCommentCreate,
@@ -16,6 +16,7 @@ from schemas.smart_reel_schema import (
     SmartReelUpdate,
 )
 from services.cloudinary_upload_service import cloudinary_upload_service
+from services.block_service import blocked_ids, hides_author
 from services.smart_reel_service import smart_reel_service
 
 router = APIRouter(prefix='/smart-reels', tags=['Smart Reels'])
@@ -44,8 +45,14 @@ async def get_smart_reels_feed(
     limit: int = Query(default=10, ge=1, le=20),
     cursor: str | None = None,
     viewer_id: str | None = Query(default=None),
+    current_user: dict | None = Depends(optional_user),
 ):
-    return smart_reel_service.get_feed(limit=limit, cursor=cursor, viewer_id=viewer_id)
+    feed = smart_reel_service.get_feed(limit=limit, cursor=cursor, viewer_id=viewer_id)
+    uid = str((current_user or {}).get("uid") or "")
+    blocked = blocked_ids(uid)
+    if blocked:
+        feed["items"] = [item for item in feed.get("items") or [] if not hides_author(item, blocked)]
+    return feed
 
 
 @router.post('', response_model=SmartReelOut)

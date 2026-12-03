@@ -243,6 +243,10 @@ The phone should stop writing these collections itself. The API is the writer. F
 | GET | `/admin/review?queue=coupons\|stores\|user-deals` | admin | Pending items |
 | POST | `/admin/review/{queue}/{id}` | admin | `{"action":"approve"}` or `reject` |
 | GET | `/health/ready` | no | Firebase, Redis, and Sentry status |
+| POST | `/api/moderation/blocks` | Bearer | Block a person. Body: `{"userId":"...","reason":"reel"}` |
+| GET | `/api/moderation/blocks` | Bearer | List people you blocked |
+| GET | `/api/moderation/blocks/{userId}` | Bearer | One block, or 404 |
+| DELETE | `/api/moderation/blocks/{userId}` | Bearer | Unblock |
 
 `POST /events/offer-click` with `{"url","store","productId"}` now also returns `affiliateUrl` when `AMAZON_TAG` or `ALIEXPRESS_TRACKING_ID` is set. Coupons and new local stores stay pending until an admin approves them. Mystery box routes return 503 unless `ENABLE_MYSTERY_BOX_REWARDS=true`.
 

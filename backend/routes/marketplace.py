@@ -1,7 +1,8 @@
 import asyncio
 from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from core.auth import require_active_user
+from core.auth import optional_user, require_active_user
+from services.block_service import blocked_ids, hides_author
 from core.market_config import normalize_market
 from services.catalog_edge_cache import catalog_cache, MARKETPLACE_FRESH_TTL, MARKETPLACE_STALE_TTL
 from services.cloudinary_upload_service import cloudinary_upload_service
@@ -77,6 +78,7 @@ async def list_marketplace_items(
     country: str = Query(default='es'),
     city: Optional[str] = None,
     category: Optional[str] = None,
+    current_user: dict | None = Depends(optional_user),
 ):
     # Read governor: cap at 40 to reduce Firestore reads per request.
     effective_limit = min(limit, 40)
@@ -99,9 +101,17 @@ async def list_marketplace_items(
         )
         return {'items': items}
 
-    return await catalog_cache.get_or_load(
+    result = await catalog_cache.get_or_load(
         key, _load, fresh_ttl=MARKETPLACE_FRESH_TTL, stale_ttl=MARKETPLACE_STALE_TTL
     )
+    uid = str((current_user or {}).get("uid") or "")
+    blocked = blocked_ids(uid)
+    if blocked and isinstance(result, dict):
+        result = {
+            **result,
+            "items": [item for item in result.get("items") or [] if not hides_author(item, blocked)],
+        }
+    return result
 
 @router.post('/items')
 def create_marketplace_item(payload: Dict[str, Any], current_user: dict = Depends(require_active_user)):
@@ -119,9 +129,12 @@ def create_marketplace_item(payload: Dict[str, Any], current_user: dict = Depend
         )
 
 @router.get('/items/{item_id}')
-def get_marketplace_item(item_id: str):
+def get_marketplace_item(item_id: str, current_user: dict | None = Depends(optional_user)):
     item = service.get_public_item(item_id)
     if not item:
+        raise HTTPException(status_code=404, detail='Marketplace item not found')
+    uid = str((current_user or {}).get("uid") or "")
+    if hides_author(item, blocked_ids(uid)):
         raise HTTPException(status_code=404, detail='Marketplace item not found')
     return item
 
