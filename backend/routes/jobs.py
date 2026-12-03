@@ -4,8 +4,6 @@ import asyncio
 import hmac
 import logging
 import os
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, status
@@ -173,19 +171,40 @@ class CatalogPurgeRequest(BaseModel):
     confirm: str = Field(min_length=1, max_length=80)
 
 
+def _purge_client():
+    from core.firebase import db
+
+    if db is None:
+        raise HTTPException(status_code=503, detail="Catalog purge is not configured")
+    return db
+
+
+@router.get("/purge-catalog/status")
+async def purge_catalog_status(
+    x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
+) -> dict:
+    """Return jobs_status/catalog_purge. Requires X-Job-Secret."""
+    _verify_secret(x_job_secret)
+    from scripts.purge_catalog import read_purge_status
+
+    client = _purge_client()
+    return await asyncio.to_thread(read_purge_status, client)
+
+
 @router.post("/purge-catalog")
 async def purge_catalog(
     body: CatalogPurgeRequest,
     x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
 ) -> dict:
     """
-    Backup then delete every products and marketplace_items document.
+    Start a background delete of products and marketplace_items.
 
     Requires X-Job-Secret and {"confirm":"DELETE-ALL-PRODUCTS"}.
-    The backup is written to /tmp and to Firestore catalog_backups before any delete.
+    Returns as soon as the run is claimed. Poll GET /api/jobs/purge-catalog/status.
+    No backup is written.
     """
     _verify_secret(x_job_secret)
-    from scripts.purge_catalog import CONFIRM_PHRASE, PurgeError, run_catalog_purge
+    from scripts.purge_catalog import CONFIRM_PHRASE, PurgeError, begin_catalog_purge
 
     if body.confirm != CONFIRM_PHRASE:
         raise HTTPException(
@@ -193,23 +212,12 @@ async def purge_catalog(
             detail="Confirmation phrase does not match",
         )
 
-    from core.firebase import db
+    client = _purge_client()
 
-    if db is None:
-        raise HTTPException(status_code=503, detail="Catalog purge is not configured")
-
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup_path = Path(f"/tmp/ofertix_catalog_purge_{stamp}.json")
-
-    def _run() -> dict:
+    def _start() -> dict:
         try:
-            return run_catalog_purge(
-                db,
-                apply=True,
-                backup_path=backup_path,
-                store_firestore_backup=True,
-            )
+            return begin_catalog_purge(client)
         except PurgeError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-    return await asyncio.to_thread(_run)
+    return await asyncio.to_thread(_start)

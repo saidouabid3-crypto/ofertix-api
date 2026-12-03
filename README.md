@@ -266,7 +266,7 @@ Jobs, all with `X-Job-Secret`:
 - `POST /api/jobs/refresh-prices?limit=50`
 - `POST /api/jobs/import-catalog`
 - `POST /api/jobs/backup-firestore` (503 until `BACKUP_GCS_BUCKET` is set)
-- `POST /api/jobs/purge-catalog` with body `{"confirm":"DELETE-ALL-PRODUCTS"}`. Backs up `products` and `marketplace_items` into `catalog_backups`, then deletes them. Prefer `python scripts/purge_catalog.py --dry-run` first.
+- `POST /api/jobs/purge-catalog` with body `{"confirm":"DELETE-ALL-PRODUCTS"}` starts a background delete of `products` and `marketplace_items`. It does not copy them. `GET /api/jobs/purge-catalog/status` returns progress from `jobs_status/catalog_purge`. The CLI is `python scripts/purge_catalog.py --dry-run` then `--apply`.
 
 Barcode scan falls back to Open Food Facts when the code is not in the catalog. That record has no store price.
 
