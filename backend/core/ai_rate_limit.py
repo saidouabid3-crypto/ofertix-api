@@ -11,7 +11,16 @@ from core.api_errors import localized_error_response
 from core.firebase import db
 from core.redis_client import redis_client
 
-FREE_AI_DAILY_LIMIT = int(os.getenv("AI_FREE_DAILY_LIMIT", "20"))
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, str(default))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+FREE_AI_DAILY_LIMIT = _env_int("AI_FREE_DAILY_LIMIT", 20)
 
 
 def _utc_day_key() -> str:

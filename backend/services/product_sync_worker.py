@@ -16,8 +16,20 @@ from utils.product_standard import normalize_product
 
 logger = logging.getLogger("ofertix.sync")
 
-SIGNIFICANT_DROP_PCT = float(os.getenv("PRICE_DROP_ALERT_PCT", "8"))
-BATCH_LIMIT = int(os.getenv("SYNC_PRODUCT_BATCH_LIMIT", "250"))
+def _env_number(name: str, default: float, *, as_int: bool = False) -> float:
+    raw = os.getenv(name, str(default))
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        logger.warning("Invalid %s=%r; using %s", name, raw, default)
+        value = default
+    if value <= 0:
+        return default
+    return int(value) if as_int else value
+
+
+SIGNIFICANT_DROP_PCT = _env_number("PRICE_DROP_ALERT_PCT", 8)
+BATCH_LIMIT = int(_env_number("SYNC_PRODUCT_BATCH_LIMIT", 250, as_int=True))
 
 
 def _parse_price(value: Any) -> float:
@@ -113,6 +125,9 @@ async def _sync_single_product(doc_id: str, data: dict[str, Any]) -> dict[str, A
 
 async def run_product_sync_batch() -> dict[str, int]:
     logger.info("Starting product sync batch (limit=%s)", BATCH_LIMIT)
+    if db is None:
+        logger.warning("Product sync skipped; Firebase is not configured")
+        return {"updated": 0, "expired": 0, "failed": 0, "scanned": 0}
 
     try:
         docs = list(

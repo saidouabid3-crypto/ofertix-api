@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from core.firebase import db
+from core.firebase import get_collection
 
 
 class CommunityRepository:
@@ -14,7 +14,7 @@ class CommunityRepository:
     }
 
     def __init__(self):
-        self.votes = db.collection(self.VOTES_COLLECTION)
+        self.votes = get_collection(self.VOTES_COLLECTION)
 
     def vote(self, target_type: str, target_id: str, user_id: str, vote: str) -> dict:
         target_type = target_type.strip()
@@ -80,7 +80,7 @@ class CommunityRepository:
         collection = self.TARGET_COLLECTIONS.get(target_type)
         if not collection:
             return
-        ref = db.collection(collection).document(target_id)
+        ref = get_collection(collection).document(target_id)
         snap = ref.get()
         current = snap.to_dict() if snap.exists else {}
         hot_votes = int((current or {}).get('hot_votes', 0))

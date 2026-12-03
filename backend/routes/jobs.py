@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 from typing import Any
@@ -26,17 +27,14 @@ def _verify_secret(provided: str | None) -> None:
     """Reject the request if JOB_SECRET is not configured or does not match."""
     expected = os.getenv(_JOB_SECRET_ENV, "").strip()
     if not expected:
+        logger.error("JOB_SECRET is not set; refusing %s", _JOB_SECRET_ENV)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error": "JOB_SECRET not configured",
-                "hint": (
-                    "Set JOB_SECRET in Render environment variables to enable "
-                    "job endpoints. Example: JOB_SECRET=<strong-random-secret>"
-                ),
-            },
+            detail="Job endpoint is not configured",
         )
-    if provided != expected:
+    provided_bytes = (provided or "").encode("utf-8")
+    expected_bytes = expected.encode("utf-8")
+    if not hmac.compare_digest(provided_bytes, expected_bytes):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-Job-Secret header.",
@@ -70,7 +68,7 @@ async def check_price_alerts(
         return result
     except Exception as exc:
         logger.exception("Price alert check job failed: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail="Price alert check failed")
 
 
 def _run_backfill(limit: int) -> dict[str, Any]:
@@ -81,7 +79,8 @@ def _run_backfill(limit: int) -> dict[str, Any]:
     try:
         docs = list(db.collection("products").limit(limit).stream())
     except Exception as exc:
-        return {"error": str(exc), "checked": 0, "recorded": 0, "skipped": 0, "errors": 1}
+        logger.warning("Backfill could not read products: %s", type(exc).__name__)
+        return {"error": "Backfill could not read products", "checked": 0, "recorded": 0, "skipped": 0, "errors": 1}
 
     checked = recorded = skipped = errors = 0
     for doc in docs:
@@ -131,4 +130,4 @@ async def backfill_price_history(
         return result
     except Exception as exc:
         logger.exception("Backfill price history job failed: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail="Price history backfill failed")

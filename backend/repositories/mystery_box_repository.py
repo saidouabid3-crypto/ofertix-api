@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from core.firebase import db
+from core.firebase import get_collection
 
 
 class MysteryBoxRepository:
@@ -11,10 +11,10 @@ class MysteryBoxRepository:
     USER_STREAKS = 'user_streaks'
 
     def __init__(self):
-        self.boxes = db.collection(self.BOXES)
-        self.opens = db.collection(self.OPENS)
-        self.rewards = db.collection(self.REWARDS)
-        self.streaks = db.collection(self.USER_STREAKS)
+        self.boxes = get_collection(self.BOXES)
+        self.opens = get_collection(self.OPENS)
+        self.rewards = get_collection(self.REWARDS)
+        self.streaks = get_collection(self.USER_STREAKS)
 
     def day_key(self) -> str:
         return datetime.utcnow().strftime('%Y-%m-%d')

@@ -1,3 +1,4 @@
+import io
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -17,6 +18,24 @@ from services.cloudinary_upload_service import cloudinary_upload_service
 from services.smart_reel_service import smart_reel_service
 
 router = APIRouter(prefix='/smart-reels', tags=['Smart Reels'])
+
+_VIDEO_MAX_BYTES = 80 * 1024 * 1024
+
+
+async def _read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
+    total = 0
+    chunks: list[bytes] = []
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail='Video must be under 80 MB')
+        chunks.append(chunk)
+    if total == 0:
+        raise HTTPException(status_code=400, detail='Empty video upload')
+    return b''.join(chunks)
 
 
 @router.get('/feed', response_model=SmartReelFeedResponse)
@@ -52,6 +71,7 @@ async def upload_smart_reel(
     if not video.content_type or not video.content_type.startswith('video/'):
         raise HTTPException(status_code=400, detail='Only video files are allowed')
 
+    video.file = io.BytesIO(await _read_upload_limited(video, _VIDEO_MAX_BYTES))
     upload_result = cloudinary_upload_service.upload_reel_video(video)
     video_url = upload_result.get('secure_url')
 

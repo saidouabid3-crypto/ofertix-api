@@ -13,8 +13,8 @@ class UserDealCreate(BaseModel):
     currency: str = Field(default='EUR', min_length=3, max_length=3)
     country: str = Field(default='ES', min_length=2, max_length=4)
     city: str = Field(default='', max_length=100)
-    latitude: Optional[float] = None
-    longitude: Optional[float] = None
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180)
     media_url: str = Field(default='', max_length=700)
     creator_id: str = Field(default='mobile_user', max_length=120)
     creator_name: str = Field(default='User', max_length=100)
@@ -22,7 +22,20 @@ class UserDealCreate(BaseModel):
     @field_validator('title', 'store', 'currency', 'country')
     @classmethod
     def clean_text(cls, value: str):
-        return value.strip()
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError('must not be blank')
+        return cleaned
+
+    @field_validator('media_url')
+    @classmethod
+    def http_media_url(cls, value: str):
+        cleaned = (value or '').strip()
+        if not cleaned:
+            return ''
+        if not cleaned.lower().startswith(('http://', 'https://')):
+            raise ValueError('media_url must start with http:// or https://')
+        return cleaned[:700]
 
 
 class UserDealOut(BaseModel):

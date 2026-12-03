@@ -1,14 +1,14 @@
 from datetime import datetime
 from uuid import uuid4
 
-from core.firebase import db
+from core.firebase import get_collection
 
 
 class AIBrainRepository:
     COLLECTION = 'ai_deal_analyses'
 
     def __init__(self):
-        self.collection = db.collection(self.COLLECTION)
+        self.collection = get_collection(self.COLLECTION)
 
     def save(self, user_id: str, payload: dict, result: dict) -> dict:
         now = datetime.utcnow().isoformat()

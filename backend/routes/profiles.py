@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
 from core.auth import require_active_user, require_user
@@ -11,6 +13,8 @@ from schemas.review_schema import ReviewListResponse
 from services.cloudinary_upload_service import cloudinary_upload_service
 from services.profile_service import profile_service
 from services.review_service import review_service
+
+logger = logging.getLogger('ofertix.profiles')
 
 router = APIRouter(prefix='/profiles', tags=['Profiles'])
 
@@ -90,8 +94,9 @@ async def upload_my_avatar(
 
     try:
         upload_result = cloudinary_upload_service.upload_profile_avatar(file)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f'Avatar upload failed: {exc}')
+    except Exception:
+        logger.exception('Avatar upload failed')
+        raise HTTPException(status_code=503, detail='Avatar upload failed')
 
     photo_url = upload_result.get('secure_url', '')
     if not photo_url:
