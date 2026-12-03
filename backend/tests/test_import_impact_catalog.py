@@ -118,12 +118,22 @@ def test_dry_run_import_deduplicates_and_batches(tmp_path: Path):
     assert stats["skip_reasons"]["duplicate_in_input"] == 1
 
 
-def test_imported_affiliate_product_is_public_but_not_seller_listing():
+def test_imported_affiliate_product_is_not_assumed_to_ship_to_spain():
     _, product, _ = build_impact_product(_row())
     prepared = prepare_public_product(product, "es")
 
-    assert is_usable_public_product(prepared, "es") is True
+    assert product["shipsTo"] == []
+    assert "es" not in product["availableCountries"]
+    assert is_usable_public_product(prepared, "es") is False
     assert prepared["isAffiliateProduct"] is True
     assert prepared["listingType"] == "affiliate_product"
     assert prepared["contactSellerEnabled"] is False
     assert prepared.get("sellerId") is None
+
+
+def test_feed_that_names_spain_stays_available_there():
+    _, product, _ = build_impact_product(_row(**{"Ships To": "ES"}))
+    prepared = prepare_public_product(product, "es")
+
+    assert product["shipsTo"] == ["es"]
+    assert is_usable_public_product(prepared, "es") is True

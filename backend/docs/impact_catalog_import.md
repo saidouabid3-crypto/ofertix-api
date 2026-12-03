@@ -18,9 +18,12 @@ cd backend
 python scripts/import_impact_catalog.py --inspect-only
 ```
 
-The script discovers `backend/data/impact_dhgate.txt` and catalog files in
-`backend/data/impact_feeds/`. It reports file size, encoding, delimiter, headers,
-row count, and first/last valid rows.
+The script reads catalog files you pass with `--path`, or the files in
+`backend/data/impact_feeds/`. It does not open a DHgate feed unless that file
+is in the folder or you pass its path. Ship-to countries come from the feed.
+A row that does not name a country is not marked as shipping to Spain.
+It reports file size, encoding, delimiter, headers, row count, and first/last
+valid rows.
 
 ## Dry Run
 

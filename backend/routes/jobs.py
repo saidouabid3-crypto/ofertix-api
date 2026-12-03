@@ -4,9 +4,12 @@ import asyncio
 import hmac
 import logging
 import os
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, status
+from pydantic import BaseModel, Field
 
 from services.price_alert_checker_service import price_alert_checker_service
 
@@ -164,3 +167,49 @@ async def backup_firestore(
     from services.backup_service import run_backup
 
     return await asyncio.to_thread(run_backup)
+
+
+class CatalogPurgeRequest(BaseModel):
+    confirm: str = Field(min_length=1, max_length=80)
+
+
+@router.post("/purge-catalog")
+async def purge_catalog(
+    body: CatalogPurgeRequest,
+    x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
+) -> dict:
+    """
+    Backup then delete every products and marketplace_items document.
+
+    Requires X-Job-Secret and {"confirm":"DELETE-ALL-PRODUCTS"}.
+    The backup is written to /tmp and to Firestore catalog_backups before any delete.
+    """
+    _verify_secret(x_job_secret)
+    from scripts.purge_catalog import CONFIRM_PHRASE, PurgeError, run_catalog_purge
+
+    if body.confirm != CONFIRM_PHRASE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Confirmation phrase does not match",
+        )
+
+    from core.firebase import db
+
+    if db is None:
+        raise HTTPException(status_code=503, detail="Catalog purge is not configured")
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_path = Path(f"/tmp/ofertix_catalog_purge_{stamp}.json")
+
+    def _run() -> dict:
+        try:
+            return run_catalog_purge(
+                db,
+                apply=True,
+                backup_path=backup_path,
+                store_firestore_backup=True,
+            )
+        except PurgeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    return await asyncio.to_thread(_run)

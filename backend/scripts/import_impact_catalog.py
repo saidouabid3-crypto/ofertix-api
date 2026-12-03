@@ -15,13 +15,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_FEEDS_DIR = BASE_DIR / "data" / "impact_feeds"
-DEFAULT_SINGLE_FEED = BASE_DIR / "data" / "impact_dhgate.txt"
 DEFAULT_REPORT_DIR = BASE_DIR / "data" / "import_reports"
 DEFAULT_CHECKPOINT_DIR = BASE_DIR / "data" / "import_checkpoints"
 SUPPORTED_TEXT_SUFFIXES = {".csv", ".tsv", ".txt"}
 SUPPORTED_EXCEL_SUFFIXES = {".xlsx", ".xls"}
 SUPPORTED_SUFFIXES = SUPPORTED_TEXT_SUFFIXES | SUPPORTED_EXCEL_SUFFIXES
-DEFAULT_COUNTRIES = ["es", "ma", "dz", "fr", "pt", "it", "de", "uk", "us", "ca", "eg", "sa", "ae", "mx"]
 CSV_ENCODINGS = ("utf-8-sig", "utf-16", "latin-1")
 UNAVAILABLE_STOCK = {
     "outofstock",
@@ -331,13 +329,22 @@ def inspect_catalog_file(path: Path) -> CatalogInspection:
     )
 
 
+def feed_ship_countries(row: dict[str, Any]) -> list[str]:
+    """Two-letter countries the feed itself names. Never invent Spain."""
+    raw = first_present(row, "Ships To", "Shipping Countries", "Available Countries", "Country")
+    codes: list[str] = []
+    for part in re.split(r"[,|;/]", raw):
+        code = clean_text(part).lower()
+        if len(code) == 2 and code.isalpha() and code not in codes:
+            codes.append(code)
+    return codes
+
+
 def discover_catalog_files(paths: Iterable[str] | None, folder: str | None) -> list[Path]:
     candidates: list[Path] = []
     if paths:
         candidates.extend(Path(path) for path in paths)
     else:
-        if DEFAULT_SINGLE_FEED.exists():
-            candidates.append(DEFAULT_SINGLE_FEED)
         feeds_dir = Path(folder) if folder else DEFAULT_FEEDS_DIR
         if feeds_dir.exists():
             candidates.extend(sorted(path for path in feeds_dir.iterdir() if path.is_file()))
@@ -413,6 +420,7 @@ def build_impact_product(row: dict[str, Any]) -> tuple[str | None, dict[str, Any
 
     doc_id = stable_impact_doc_id(program_id, source_id or affiliate_url, affiliate_url)
     now = utc_now()
+    ship_countries = feed_ship_countries(row)
     product: dict[str, Any] = {
         "id": doc_id,
         "sku": sku,
@@ -446,9 +454,9 @@ def build_impact_product(row: dict[str, Any]) -> tuple[str | None, dict[str, Any
         "lastUpdatedFromFeed": first_present(row, "Last Updated"),
         "countryCode": "global",
         "country": "global",
-        "isExplicitlyGlobal": True,
-        "availableCountries": DEFAULT_COUNTRIES,
-        "shipsTo": DEFAULT_COUNTRIES,
+        "isExplicitlyGlobal": bool(ship_countries),
+        "availableCountries": ship_countries,
+        "shipsTo": ship_countries,
         "marketType": "international",
         "pickupOnly": False,
         "status": "active",

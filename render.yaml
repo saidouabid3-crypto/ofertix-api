@@ -117,8 +117,6 @@ services:
         value: "false"
       - key: CASHBACK_ENABLED
         value: "false"
-      - key: ZENROWS_RUN
-        value: "false"
 
       # Render fills this once. Job routes stay 503 until it exists.
       - key: JOB_SECRET
@@ -178,8 +176,6 @@ services:
       - key: ONESIGNAL_REST_API_KEY
         sync: false
       - key: IMPACT_FEED_PATH
-        sync: false
-      - key: ZENROWS_API_KEY
         sync: false
       - key: CASHBACK_PROVIDER
         sync: false
