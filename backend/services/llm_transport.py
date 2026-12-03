@@ -78,6 +78,57 @@ class LLMProvider(ABC):
     @abstractmethod
     def _headers(self) -> dict[str, str]: ...
 
+    def supports_vision(self) -> bool:
+        """True when this provider's configured model can read a product photo."""
+        return False
+
+    async def complete_image(
+        self,
+        *,
+        prompt: str,
+        image_base64: str,
+        mime_type: str,
+    ) -> str:
+        """Identify a product photo. OpenAI-compatible providers share this request."""
+        body: dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Identify the product in this photo."},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{mime_type};base64,{image_base64}"
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    self._endpoint(), headers=self._headers(), json=body
+                )
+                response.raise_for_status()
+                data = response.json()
+        except httpx.HTTPStatusError as exc:
+            raise LLMTransportError(
+                f"{self.name}: visual request failed ({exc.response.status_code})"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LLMTransportError(f"{self.name}: visual request failed") from exc
+
+        try:
+            return str(data["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMTransportError(f"{self.name}: malformed visual payload") from exc
+
     async def complete(
         self,
         *,
@@ -114,6 +165,10 @@ class LLMProvider(ABC):
 class OpenAIProvider(LLMProvider):
     name = "openai"
 
+    def supports_vision(self) -> bool:
+        model = self.model.lower()
+        return any(token in model for token in ("gpt-4o", "gpt-4.1", "gpt-4-turbo", "vision"))
+
     @property
     def api_key(self) -> str:
         return os.getenv("OPENAI_API_KEY", "")
@@ -130,6 +185,13 @@ class OpenAIProvider(LLMProvider):
 
 class OpenRouterProvider(LLMProvider):
     name = "openrouter"
+
+    def supports_vision(self) -> bool:
+        model = self.model.lower()
+        return any(
+            token in model
+            for token in ("gpt-4o", "gpt-4.1", "gemini", "vision", "claude-3", "pixtral")
+        )
 
     @property
     def api_key(self) -> str:
@@ -150,6 +212,9 @@ class OpenRouterProvider(LLMProvider):
 class GroqProvider(LLMProvider):
     name = "groq"
 
+    def supports_vision(self) -> bool:
+        return "vision" in self.model.lower()
+
     @property
     def api_key(self) -> str:
         return os.getenv("GROQ_API_KEY", "")
@@ -166,6 +231,50 @@ class GroqProvider(LLMProvider):
 
 class GeminiProvider(LLMProvider):
     name = "gemini"
+
+    def supports_vision(self) -> bool:
+        return True
+
+    async def complete_image(
+        self,
+        *,
+        prompt: str,
+        image_base64: str,
+        mime_type: str,
+    ) -> str:
+        body = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": f"{prompt}\n\nIdentify the product in this photo."},
+                        {"inline_data": {"mime_type": mime_type, "data": image_base64}},
+                    ],
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    self._endpoint(), headers=self._headers(), json=body
+                )
+                response.raise_for_status()
+                data = response.json()
+        except httpx.HTTPStatusError as exc:
+            raise LLMTransportError(
+                f"{self.name}: visual request failed ({exc.response.status_code})"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LLMTransportError(f"{self.name}: visual request failed") from exc
+
+        try:
+            return str(data["candidates"][0]["content"]["parts"][0]["text"])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMTransportError(f"{self.name}: malformed visual payload") from exc
 
     @property
     def api_key(self) -> str:
@@ -326,6 +435,59 @@ class LLMTransport:
             "vision": self.vision_provider_name,
             "providers": providers,
         }
+
+    def vision_providers(self) -> list[LLMProvider]:
+        """Configured providers whose model can read a product photo."""
+        ordered = [self.vision_provider_name, "gemini", "openai", "openrouter", "groq"]
+        providers: list[LLMProvider] = []
+        seen: set[str] = set()
+        for name in ordered:
+            normalized = self._normalize_provider(name)
+            if normalized in seen or normalized not in self._SUPPORTED_PROVIDERS:
+                continue
+            seen.add(normalized)
+            provider = self._provider(normalized)
+            if provider.is_configured and provider.supports_vision():
+                providers.append(provider)
+        return providers
+
+    def vision_ready(self) -> bool:
+        return bool(self.vision_providers())
+
+    async def complete_vision_json(
+        self,
+        *,
+        prompt: str,
+        image_base64: str,
+        mime_type: str,
+    ) -> LLMCompletion:
+        """Ask a vision model for JSON. Raises AI_PROVIDER_NOT_CONFIGURED when none can see images."""
+        providers = self.vision_providers()
+        if not providers:
+            raise LLMTransportError(
+                "No vision-capable AI provider is configured",
+                code="AI_PROVIDER_NOT_CONFIGURED",
+                providers=[],
+                role="vision",
+            )
+        errors: list[str] = []
+        for provider in providers:
+            try:
+                content = await provider.complete_image(
+                    prompt=prompt,
+                    image_base64=image_base64,
+                    mime_type=mime_type,
+                )
+                return LLMCompletion(content=content, provider=provider.name, model=provider.model)
+            except LLMTransportError as exc:
+                errors.append(str(exc))
+                logger.warning("Vision provider %s failed: %s", provider.name, exc)
+        raise LLMTransportError(
+            "All vision providers failed",
+            code="AI_PROVIDER_FAILED",
+            providers=[provider.name for provider in providers],
+            role="vision",
+        )
 
     def is_configured(
         self,

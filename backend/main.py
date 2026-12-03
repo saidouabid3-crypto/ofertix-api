@@ -208,6 +208,8 @@ ROUTER_MODULES: tuple[str, ...] = (
     "routes.ai_deal_brain",
     "routes.local_engine",
     "routes.jobs",
+    "routes.visual_search",
+    "routes.price_alerts",
 )
 
 
