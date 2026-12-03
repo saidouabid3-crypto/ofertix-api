@@ -59,7 +59,8 @@ async def check_price_alerts(
         curl -X POST https://your-api.onrender.com/api/jobs/check-price-alerts \\
              -H "X-Job-Secret: your-secret"
 
-    Response: {checked, triggered, skipped, errors}
+    Response: {checked, triggered, skipped, errors, push}
+    push.provider is "onesignal" or "record_only".
     """
     _verify_secret(x_job_secret)
     logger.info("Manual price alert check triggered via API")

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from core.firebase import db
+from services import onesignal_service
 from services.push_notification_service import push_notification_service
 
 logger = logging.getLogger("ofertix.price_alert_checker")
@@ -34,12 +35,28 @@ class PriceAlertCheckerService:
         Returns a summary dict: {checked, triggered, skipped, errors}
         """
         checked = triggered = skipped = errors = 0
+        push_sent = recorded = 0
+        if db is None:
+            logger.error("Price alert checker skipped; Firebase is not configured")
+            return {
+                "checked": 0,
+                "triggered": 0,
+                "skipped": 0,
+                "errors": 1,
+                "push": {"provider": "record_only", "sent": 0, "recorded": 0},
+            }
 
         try:
             docs = await asyncio.to_thread(self._fetch_active_alerts)
         except Exception as exc:
             logger.error("Failed to fetch active alerts: %s", exc)
-            return {"checked": 0, "triggered": 0, "skipped": 0, "errors": 1}
+            return {
+                "checked": 0,
+                "triggered": 0,
+                "skipped": 0,
+                "errors": 1,
+                "push": {"provider": self._push_provider(), "sent": 0, "recorded": 0},
+            }
 
         logger.info("Price alert checker: %d active alert(s) to process", len(docs))
 
@@ -47,9 +64,11 @@ class PriceAlertCheckerService:
             checked += 1
             try:
                 outcome = await self._process_alert(doc)
-                if outcome == "triggered":
+                if outcome["status"] == "triggered":
                     triggered += 1
-                elif outcome == "skipped":
+                    push_sent += int(outcome.get("push_sent") or 0)
+                    recorded += int(outcome.get("recorded") or 0)
+                elif outcome["status"] == "skipped":
                     skipped += 1
             except Exception as exc:
                 errors += 1
@@ -71,7 +90,16 @@ class PriceAlertCheckerService:
             "triggered": triggered,
             "skipped": skipped,
             "errors": errors,
+            "push": {
+                "provider": self._push_provider(),
+                "sent": push_sent,
+                "recorded": recorded,
+            },
         }
+
+    @staticmethod
+    def _push_provider() -> str:
+        return "onesignal" if onesignal_service.is_configured() else "record_only"
 
     # ── Firestore helpers ──────────────────────────────────────────────────────
 
@@ -91,14 +119,17 @@ class PriceAlertCheckerService:
 
     # ── Per-alert processing ───────────────────────────────────────────────────
 
-    async def _process_alert(self, doc: Any) -> str:
-        """Returns 'triggered', 'skipped', or 'no_change'."""
+    async def _process_alert(self, doc: Any) -> dict[str, Any]:
+        """Returns status triggered, skipped, or no_change, plus delivery flags."""
         data: dict[str, Any] = doc.to_dict() or {}
 
         product_id = str(data.get("productId") or "").strip()
         target_price = self._to_float(data.get("targetPrice"))
+        baseline_price = self._to_float(
+            data.get("baselinePrice") or data.get("currentPrice") or data.get("newPrice")
+        )
         stored_price = self._to_float(
-            data.get("currentPrice") or data.get("newPrice")
+            data.get("currentPrice") or data.get("newPrice") or data.get("baselinePrice")
         )
         currency = str(data.get("currency") or "EUR").strip()
         product_name = str(
@@ -106,17 +137,18 @@ class PriceAlertCheckerService:
         ).strip()
         user_id = str(data.get("userId") or "").strip()
 
-        # Validation — skip malformed alerts rather than crashing.
-        if not product_id or target_price is None or target_price <= 0:
+        # A target price is optional. Without one, the alert fires on a drop
+        # below the price captured when the alert was created.
+        if not product_id or (target_price is None and baseline_price is None):
             await asyncio.to_thread(
                 self._safe_update,
                 doc,
                 {
-                    "lastError": "missing or invalid productId/targetPrice",
+                    "lastError": "missing productId or price to compare",
                     "lastCheckedAt": _now_iso(),
                 },
             )
-            return "skipped"
+            return {"status": "skipped"}
 
         # Resolve the latest price.
         latest_price = await self._resolve_latest_price(product_id, stored_price)
@@ -130,14 +162,20 @@ class PriceAlertCheckerService:
                     "lastCheckedAt": _now_iso(),
                 },
             )
-            return "skipped"
+            return {"status": "skipped"}
 
         base_update: dict[str, Any] = {
             "lastCheckedAt": _now_iso(),
             "latestPrice": latest_price,
         }
 
-        if latest_price <= target_price:
+        should_trigger = False
+        if target_price is not None and latest_price <= target_price:
+            should_trigger = True
+        elif target_price is None and baseline_price is not None and latest_price < baseline_price:
+            should_trigger = True
+
+        if should_trigger:
             # ── Condition met: trigger ─────────────────────────────────────
             base_update.update(
                 {
@@ -149,37 +187,64 @@ class PriceAlertCheckerService:
             )
             await asyncio.to_thread(self._safe_update, doc, base_update)
 
-            # Send push notification (FCM) + store Firestore notification record.
-            await push_notification_service.notify_price_drop(
-                product_id=product_id,
-                product_name=product_name,
-                old_price=stored_price or latest_price,
-                new_price=latest_price,
-                currency=currency,
-            )
+            push_sent = False
+            if onesignal_service.is_configured():
+                push_sent = await onesignal_service.send_to_user(
+                    user_id=user_id,
+                    title="Price drop alert",
+                    body=self._notification_body(
+                        product_name, latest_price, currency, target_price
+                    ),
+                    data={
+                        "type": "price_drop",
+                        "productId": product_id,
+                        "newPrice": f"{latest_price:.2f}",
+                        "currency": currency,
+                    },
+                )
+            else:
+                # Keep the existing FCM path until OneSignal is configured.
+                await push_notification_service.notify_price_drop(
+                    product_id=product_id,
+                    product_name=product_name,
+                    old_price=stored_price or latest_price,
+                    new_price=latest_price,
+                    currency=currency,
+                )
 
-            # Write a targeted notification record for the alert owner so
-            # the Flutter NotificationsScreen can show it even without FCM.
-            await self._write_notification_record(
+            recorded = await self._write_notification_record(
                 user_id=user_id,
                 data=data,
                 latest_price=latest_price,
                 currency=currency,
+                target_price=target_price,
+                push_sent=push_sent,
             )
 
             logger.info(
-                "Alert %s triggered — product=%s latestPrice=%.2f targetPrice=%.2f %s",
+                "Alert %s triggered — product=%s latestPrice=%.2f target=%s %s",
                 doc.id,
                 product_id,
                 latest_price,
                 target_price,
                 currency,
             )
-            return "triggered"
+            return {"status": "triggered", "push_sent": push_sent, "recorded": recorded}
 
         # ── Condition not met: update tracking fields only ─────────────────
         await asyncio.to_thread(self._safe_update, doc, base_update)
-        return "no_change"
+        return {"status": "no_change"}
+
+    @staticmethod
+    def _notification_body(
+        product_name: str, latest_price: float, currency: str, target_price: float | None
+    ) -> str:
+        if target_price is not None:
+            return (
+                f"{product_name} dropped to {latest_price:.2f} {currency} "
+                f"(your target: {target_price:.2f})"
+            )
+        return f"{product_name} dropped to {latest_price:.2f} {currency}"
 
     # ── Price resolution ───────────────────────────────────────────────────────
 
@@ -243,26 +308,25 @@ class PriceAlertCheckerService:
         data: dict[str, Any],
         latest_price: float,
         currency: str,
-    ) -> None:
+        target_price: float | None = None,
+        push_sent: bool = False,
+    ) -> bool:
         """
         Writes a Firestore notifications record so Flutter can display it
-        even if FCM delivery is not yet wired for this user.
+        even when OneSignal or FCM delivery is not configured.
         """
-        if not user_id:
-            return
+        if not user_id or db is None:
+            return False
 
         product_name = str(data.get("productName") or data.get("name") or "")
-        target_price = self._to_float(data.get("targetPrice")) or 0.0
         product_id = str(data.get("productId") or "")
+        provider = "onesignal" if onesignal_service.is_configured() else "record_only"
 
         record: dict[str, Any] = {
             "userId": user_id,
             "type": "price_drop",
             "title": f"Price drop: {product_name}" if product_name else "Price drop alert",
-            "body": (
-                f"{product_name} dropped to {latest_price:.2f} {currency}"
-                f" (your target: {target_price:.2f})"
-            ),
+            "body": self._notification_body(product_name, latest_price, currency, target_price),
             "productId": product_id,
             "productName": product_name,
             "currentPrice": latest_price,
@@ -271,15 +335,19 @@ class PriceAlertCheckerService:
             "productImage": str(data.get("productImage") or data.get("image") or ""),
             "affiliateUrl": str(data.get("affiliateUrl") or ""),
             "source": "price_alert_checker",
+            "pushProvider": provider,
+            "pushSent": push_sent,
             "read": False,
             "createdAt": _now_iso(),
         }
         try:
             await asyncio.to_thread(db.collection("notifications").add, record)
+            return True
         except Exception as exc:
             logger.debug(
                 "Could not write notification record for user %s: %s", user_id, exc
             )
+            return False
 
     @staticmethod
     def _to_float(value: Any) -> float | None:
