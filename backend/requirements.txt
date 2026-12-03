@@ -17,3 +17,4 @@ pytest-mock==3.14.0
 python-multipart==0.0.20
 redis==5.2.1
 APScheduler==3.10.4
+sentry-sdk==2.19.2

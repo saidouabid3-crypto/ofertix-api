@@ -17,7 +17,7 @@ class CouponRepository:
         coupon = {
             'id': coupon_id,
             **data,
-            'status': 'active',
+            'status': 'pending',
             'verified_works': 0,
             'verified_failed': 0,
             'trust_score': 50,

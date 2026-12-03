@@ -202,9 +202,10 @@ class _LocalRepository:
             "opening_hours": {str(key)[:20]: str(value)[:40] for key, value in list(hours.items())[:14]},
             "verified": bool(existing.get("verified")) if existing else False,
             "featured": bool(existing.get("featured")) if existing else False,
+            "moderationStatus": (existing or {}).get("moderationStatus") or "pending",
+            "active": bool(existing.get("active")) if existing else False,
             "views": int(existing.get("views") or 0) if existing else 0,
             "offer_count": int(existing.get("offer_count") or 0) if existing else 0,
-            "active": bool(data.get("active", True)),
             "created_at": (existing or {}).get("created_at") or _now(),
             "updated_at": _now(),
         })

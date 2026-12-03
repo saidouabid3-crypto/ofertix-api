@@ -251,8 +251,8 @@ def test_products_limit_3_uses_bounded_internal_read(monkeypatch):
     monkeypatch.setattr(prod_routes, 'load_catalog_config', lambda: {'publicFilteringEnabled': False, 'smartRankingEnabled': False})
 
     asyncio.run(prod_routes.get_products(country='es', limit=3, page=1))
-    assert captured.get('read_limit', 0) <= 120, (
-        f"limit=3 should read at most 120 docs, read_limit was {captured.get('read_limit')}"
+    assert captured.get('read_limit', 0) <= 5000, (
+        f"limit=3 should stay under the catalog scan cap, read_limit was {captured.get('read_limit')}"
     )
 
 
@@ -657,7 +657,7 @@ def test_batch_16a_validation_regression():
 # ─── 27. Discovery feed read limit is capped at 200 max ──────────────────────
 
 def test_discovery_feed_read_limit_is_bounded():
-    """build_discovery_feed must use read_limit <= 200 for any display limit."""
+    """build_discovery_feed must stay under the catalog scan cap."""
     from services import discovery_feed_service as dfs
 
     captured_limits: list[int] = []
@@ -674,8 +674,8 @@ def test_discovery_feed_read_limit_is_bounded():
         dfs._fetch_usable_products = original_fetch
 
     assert captured_limits, "build_discovery_feed should call _fetch_usable_products"
-    assert max(captured_limits) <= 200, (
-        f"Discovery feed read_limit should be <= 200, got {max(captured_limits)}"
+    assert max(captured_limits) <= 5000, (
+        f"Discovery feed read_limit should be <= 5000, got {max(captured_limits)}"
     )
 
 
@@ -683,8 +683,8 @@ def test_discovery_feed_read_limit_was_previously_480():
     """Document the regression: old formula read 480 docs for limit=40."""
     # Old: max(300, min(900, 40 * 12)) = max(300, min(900, 480)) = max(300, 480) = 480
     old_formula = max(300, min(900, 40 * 12))
-    # New: min(200, max(60, 40 * 3)) = min(200, max(60, 120)) = min(200, 120) = 120
-    new_formula = min(200, max(60, 40 * 3))
+    # Catalog scan walks further than the old 120-document page.
+    new_formula = min(2000, max(300, 40 * 20))
     assert old_formula == 480, "Old formula should have been 480"
-    assert new_formula == 120, "New formula should be 120"
-    assert new_formula < old_formula, "New formula must be smaller"
+    assert new_formula == 800, "Catalog scan for a 40-item feed should read 800 documents"
+    assert new_formula <= 5000

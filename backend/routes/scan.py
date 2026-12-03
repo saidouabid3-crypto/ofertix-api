@@ -158,6 +158,12 @@ async def scan_product(request: ScanRequest, http_request: Request) -> Any:
                 break
 
         matched = identifier_hits or text_hits
+        if not matched:
+            from services.open_food_facts import lookup_barcode
+
+            external = lookup_barcode(code)
+            if external:
+                matched = [external]
         query = _best_query(matched[0]) if matched else code
 
         return ScanResponse(

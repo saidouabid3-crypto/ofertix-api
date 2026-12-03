@@ -5,11 +5,19 @@ class ProfileService:
     def get_profile(self, uid: str):
         return profile_repository.get_profile(uid)
 
-    def get_creator_reels(self, uid: str, limit: int = 30):
-        return profile_repository.get_creator_reels(creator_id=uid, limit=limit)
+    def get_creator_reels(self, uid: str, limit: int = 30, *, include_unpublished: bool = False):
+        return profile_repository.get_creator_reels(
+            creator_id=uid,
+            limit=limit,
+            include_unpublished=include_unpublished,
+        )
 
-    def get_sell_items(self, uid: str, limit: int = 30):
-        return profile_repository.get_sell_items(seller_id=uid, limit=limit)
+    def get_sell_items(self, uid: str, limit: int = 30, *, include_unpublished: bool = False):
+        return profile_repository.get_sell_items(
+            seller_id=uid,
+            limit=limit,
+            include_unpublished=include_unpublished,
+        )
 
     def update_profile(self, uid: str, data: dict):
         return profile_repository.update_profile(uid, data)

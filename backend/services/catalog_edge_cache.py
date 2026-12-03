@@ -225,6 +225,11 @@ class CatalogEdgeCache:
         if entry is not None and entry.is_fresh:
             self._metrics.hit += 1
             return self._annotate(entry.value, hit=True, stale=False)
+        shared = self._redis_cache_get(key)
+        if shared is not None:
+            self._store(key, shared, fresh_ttl, stale_ttl)
+            self._metrics.hit += 1
+            return self._annotate(shared, hit=True, stale=False)
 
         # 2. Single-flight gate
         lock = self._lock_for(key)
@@ -239,6 +244,7 @@ class CatalogEdgeCache:
             try:
                 value = await loader()
                 self._store(key, value, fresh_ttl, stale_ttl)
+                self._redis_cache_set(key, value, fresh_ttl)
                 self._metrics.miss += 1
                 return self._annotate(value, hit=False, stale=False)
 
@@ -280,6 +286,33 @@ class CatalogEdgeCache:
 
     def mark_warmup_done(self) -> None:
         self._metrics.last_warmup_at = datetime.now(timezone.utc).isoformat()
+
+    def _redis_cache_get(self, key: str) -> dict[str, Any] | None:
+        from core.redis_client import redis_client
+
+        if redis_client.is_memory_fallback:
+            return None
+        try:
+            raw = redis_client.raw.get(f"catalog:{key}")
+        except Exception:
+            return None
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _redis_cache_set(self, key: str, value: dict[str, Any], ttl: int) -> None:
+        from core.redis_client import redis_client
+
+        if redis_client.is_memory_fallback:
+            return
+        try:
+            redis_client.raw.set(f"catalog:{key}", json.dumps(value, default=str), ex=max(ttl, 30))
+        except Exception:
+            logger.debug("Catalog cache was not written to Redis")
 
 
 # ─── Singleton ─────────────────────────────────────────────────────────────────

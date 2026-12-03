@@ -132,3 +132,35 @@ async def backfill_price_history(
     except Exception as exc:
         logger.exception("Backfill price history job failed: %s", exc)
         raise HTTPException(status_code=500, detail="Price history backfill failed")
+
+
+@router.post("/refresh-prices")
+async def refresh_prices(
+    limit: int = 50,
+    x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
+) -> dict:
+    _verify_secret(x_job_secret)
+    from services.price_refresh_service import refresh_batch
+
+    return await asyncio.to_thread(refresh_batch, max(1, min(limit, 200)))
+
+
+@router.post("/import-catalog")
+async def import_catalog(
+    x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
+) -> dict:
+    _verify_secret(x_job_secret)
+    from importers.impact import import_impact
+
+    result = await asyncio.to_thread(import_impact)
+    return result if isinstance(result, dict) else {"ok": True}
+
+
+@router.post("/backup-firestore")
+async def backup_firestore(
+    x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
+) -> dict:
+    _verify_secret(x_job_secret)
+    from services.backup_service import run_backup
+
+    return await asyncio.to_thread(run_backup)
