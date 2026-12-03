@@ -247,8 +247,19 @@ The phone should stop writing these collections itself. The API is the writer. F
 | GET | `/api/moderation/blocks` | Bearer | List people you blocked |
 | GET | `/api/moderation/blocks/{userId}` | Bearer | One block, or 404 |
 | DELETE | `/api/moderation/blocks/{userId}` | Bearer | Unblock |
+| GET | `/ads/banners` | no | Active banners. Query: `placement`, `country`, `limit` |
+| GET | `/admin/ads` | admin | Every banner. Query: `placement`, `active`, `limit` |
+| POST | `/admin/ads` | admin | Create a banner |
+| PATCH | `/admin/ads/{id}` | admin | Update a banner. Send `startAt` or `endAt` as `null` to clear it |
+| DELETE | `/admin/ads/{id}` | admin | Delete a banner |
 
 `POST /events/offer-click` with `{"url","store","productId"}` now also returns `affiliateUrl` when `AMAZON_TAG` or `ALIEXPRESS_TRACKING_ID` is set. Coupons and new local stores stay pending until an admin approves them. Mystery box routes return 503 unless `ENABLE_MYSTERY_BOX_REWARDS=true`.
+
+Profile edits stay on `PUT /profiles/me`. The same safe fields can also be written by the signed-in owner directly to `users/{uid}` (`display_name`, `username`, `username_lower`, `bio`, `country`, `city`, `currency`, `is_creator`, `updated_at`). The rules reject `premium`, `role`, `isAdmin`, `banned`, verification, and `photo_url`. Avatars stay on `POST /profiles/me/avatar`.
+
+`GET /profiles/{uid}/reels` and `GET /profiles/{uid}/sell-items` return approved public rows to everyone. The same calls with that person's Firebase token also return their unpublished reels and marketplace items. A direct Firestore read of someone else's unpublished reel or listing stays denied.
+
+Follows, conversations, and messages can still be written from the phone. A follow document id must be `{followerUid}_{creatorUid}` and `follower_id` must be the signed-in user. A conversation id must be `{buyerUid}_{creatorUid}_{reelId}`, both ids must be in `participants`, and only those two can read it. A message's `sender_id` must be the signed-in user and `receiver_id` must be the other participant. The server follow routes `POST /profiles/{uid}/follow` and `DELETE /profiles/{uid}/follow` remain available.
 
 Jobs, all with `X-Job-Secret`:
 
@@ -290,7 +301,7 @@ Set these on the host. The API will not invent them.
 - `GOOGLE_PLAY_PACKAGE_NAME` and `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`, and `APPLE_SHARED_SECRET` plus `APPLE_BUNDLE_ID`, before anyone can buy premium.
 - `AMAZON_TAG` so product opens keep the affiliate tag.
 - `JOB_SECRET`, then cron for `/api/jobs/refresh-prices`, `/api/jobs/import-catalog`, `/api/jobs/check-price-alerts`, and `/api/jobs/backup-firestore`.
-- Deploy `firestore.rules` with `firebase deploy --only firestore:rules`. The phone must stop writing favorites, watchlist, device tokens, ads, and price alerts itself.
+- Deploy `firestore.rules` with `firebase deploy --only firestore:rules`. The phone must stop writing favorites, watchlist, device tokens, ads, and price alerts itself. Banners are `GET /ads/banners` for the app and `/admin/ads` for the admin form.
 
 ## Security notes
 

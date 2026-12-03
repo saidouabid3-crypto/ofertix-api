@@ -2,7 +2,7 @@ import logging
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
-from core.auth import require_active_user, require_user
+from core.auth import optional_user, require_active_user, require_user
 from schemas.profile_schema import (
     CreatorProfileResponse,
     ProfileUpdateIn,
@@ -17,6 +17,12 @@ from services.review_service import review_service
 logger = logging.getLogger('ofertix.profiles')
 
 router = APIRouter(prefix='/profiles', tags=['Profiles'])
+
+
+def _viewer_is_owner(uid: str, current_user) -> bool:
+    if not isinstance(current_user, dict):
+        return False
+    return str(current_user.get('uid') or '').strip() == (uid or '').strip()
 
 
 @router.get('/me', response_model=PublicProfileOut)
@@ -44,8 +50,17 @@ async def get_public_profile(uid: str):
 
 
 @router.get('/{uid}/reels', response_model=list[SmartReelOut])
-async def get_creator_reels(uid: str, limit: int = Query(default=30, ge=1, le=50)):
-    return profile_service.get_creator_reels(uid=uid, limit=limit)
+async def get_creator_reels(
+    uid: str,
+    limit: int = Query(default=30, ge=1, le=50),
+    current_user: dict | None = Depends(optional_user),
+):
+    """Approved reels for everyone. The creator's own token also returns unpublished reels."""
+    return profile_service.get_creator_reels(
+        uid=uid,
+        limit=limit,
+        include_unpublished=_viewer_is_owner(uid, current_user),
+    )
 
 
 @router.get('/{uid}/reviews', response_model=ReviewListResponse)
@@ -54,8 +69,19 @@ async def get_profile_reviews(uid: str, limit: int = Query(default=20, ge=1, le=
 
 
 @router.get('/{uid}/sell-items')
-async def get_profile_sell_items(uid: str, limit: int = Query(default=30, ge=1, le=50)):
-    return {'items': profile_service.get_sell_items(uid=uid, limit=limit)}
+async def get_profile_sell_items(
+    uid: str,
+    limit: int = Query(default=30, ge=1, le=50),
+    current_user: dict | None = Depends(optional_user),
+):
+    """Public listings for everyone. The seller's own token also returns unpublished items."""
+    return {
+        'items': profile_service.get_sell_items(
+            uid=uid,
+            limit=limit,
+            include_unpublished=_viewer_is_owner(uid, current_user),
+        )
+    }
 
 
 @router.get('/{uid}/creator', response_model=CreatorProfileResponse)

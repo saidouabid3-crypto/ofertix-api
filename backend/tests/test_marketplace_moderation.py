@@ -338,6 +338,10 @@ def test_seller_profile_includes_only_approved_active():
     assert 'hidden' not in ids
     assert 'rejected' not in ids
 
+    owned = repo.get_sell_items('seller-1', include_unpublished=True)
+    owned_ids = {i['id'] for i in owned}
+    assert {'approved', 'active', 'pending', 'hidden', 'rejected'} <= owned_ids
+
 
 # ── 23-27. Regression: catalog stack untouched ───────────────────────────────
 

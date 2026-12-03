@@ -228,6 +228,7 @@ ROUTER_MODULES: tuple[str, ...] = (
     "routes.smart_reels",
     "routes.user_deals",
     "routes.admin",
+    "routes.admin_ads",
     "routes.intelligence",
     "routes.setup",
     "routes.ai_deal_brain",

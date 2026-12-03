@@ -32,19 +32,22 @@ class ProfileRepository:
         data['uid'] = data.get('uid') or uid
         return self._normalize_profile(data)
 
-    def get_creator_reels(self, creator_id: str, limit: int = 30) -> list[dict]:
+    def get_creator_reels(
+        self,
+        creator_id: str,
+        limit: int = 30,
+        *,
+        include_unpublished: bool = False,
+    ) -> list[dict]:
         creator_id = (creator_id or '').strip()
         if not creator_id:
             return []
 
         limit = max(1, min(limit, 50))
-        docs = list(
-            self.reels
-            .where('creator_id', '==', creator_id)
-            .where('status', '==', 'approved')
-            .limit(limit)
-            .stream()
-        )
+        query = self.reels.where('creator_id', '==', creator_id)
+        if not include_unpublished:
+            query = query.where('status', '==', 'approved')
+        docs = list(query.limit(limit).stream())
 
         items = []
         for doc in docs:
@@ -55,7 +58,13 @@ class ProfileRepository:
         items.sort(key=lambda x: str(x.get('created_at') or ''), reverse=True)
         return items
 
-    def get_sell_items(self, seller_id: str, limit: int = 30) -> list[dict]:
+    def get_sell_items(
+        self,
+        seller_id: str,
+        limit: int = 30,
+        *,
+        include_unpublished: bool = False,
+    ) -> list[dict]:
         seller_id = (seller_id or '').strip()
         if not seller_id:
             return []
@@ -82,7 +91,7 @@ class ProfileRepository:
                 }
                 if owner_ids and seller_id not in owner_ids:
                     continue
-                if not is_public_marketplace_item(data):
+                if not include_unpublished and not is_public_marketplace_item(data):
                     continue
                 data['id'] = data.get('id') or doc.id
                 data['sellerId'] = data.get('sellerId') or seller_id
