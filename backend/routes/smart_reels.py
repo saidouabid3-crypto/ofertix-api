@@ -48,7 +48,8 @@ async def get_smart_reels_feed(
     current_user: dict | None = Depends(optional_user),
 ):
     feed = smart_reel_service.get_feed(limit=limit, cursor=cursor, viewer_id=viewer_id)
-    uid = str((current_user or {}).get("uid") or "")
+    viewer = current_user if isinstance(current_user, dict) else None
+    uid = str((viewer or {}).get("uid") or "")
     blocked = blocked_ids(uid)
     if blocked:
         feed["items"] = [item for item in feed.get("items") or [] if not hides_author(item, blocked)]

@@ -104,7 +104,8 @@ async def list_marketplace_items(
     result = await catalog_cache.get_or_load(
         key, _load, fresh_ttl=MARKETPLACE_FRESH_TTL, stale_ttl=MARKETPLACE_STALE_TTL
     )
-    uid = str((current_user or {}).get("uid") or "")
+    viewer = current_user if isinstance(current_user, dict) else None
+    uid = str((viewer or {}).get("uid") or "")
     blocked = blocked_ids(uid)
     if blocked and isinstance(result, dict):
         result = {
@@ -133,7 +134,8 @@ def get_marketplace_item(item_id: str, current_user: dict | None = Depends(optio
     item = service.get_public_item(item_id)
     if not item:
         raise HTTPException(status_code=404, detail='Marketplace item not found')
-    uid = str((current_user or {}).get("uid") or "")
+    viewer = current_user if isinstance(current_user, dict) else None
+    uid = str((viewer or {}).get("uid") or "")
     if hides_author(item, blocked_ids(uid)):
         raise HTTPException(status_code=404, detail='Marketplace item not found')
     return item
