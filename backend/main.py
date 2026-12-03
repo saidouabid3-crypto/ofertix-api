@@ -15,11 +15,13 @@ from fastapi.responses import JSONResponse
 from core.api_envelope import ApiEnvelopeMiddleware, error_payload, success_payload
 from core.ai_rate_limit import ai_quota_exceeded_response
 from core.firebase import FirestoreNotConfigured, db as firestore_db
+from core.observability import capture_exception, init_sentry
 from core.middleware import LocaleMiddleware
 from core.redis_client import redis_client
 from services.scheduler_service import scheduler_service
 
 load_dotenv()
+init_sentry()
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -36,6 +38,12 @@ async def lifespan(app: FastAPI):
         logger.warning(
             "CORS allows every origin. Set CORS_ALLOW_ORIGINS to an explicit list before exposing a browser client."
         )
+    if not os.getenv("REDIS_URL", "").strip():
+        logger.error(
+            "REDIS_URL is not set. AI limits and public rate limits stay in this process and reset on restart."
+        )
+    if not os.getenv("SENTRY_DSN", "").strip():
+        logger.warning("SENTRY_DSN is not set. Production errors are not shipped to an error tracker.")
     redis_client.connect()
     if os.getenv("ENABLE_PRODUCT_SYNC_WORKER", "true").strip().lower() in {"1", "true", "yes", "on"}:
         try:
@@ -147,6 +155,7 @@ async def firestore_not_configured_handler(request: Request, exc: FirestoreNotCo
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.exception("Unhandled error at %s: %s", request.url.path, exc)
+    capture_exception(exc)
     try:
         from datetime import datetime, timezone
 
@@ -179,6 +188,22 @@ async def health() -> dict[str, object]:
             "version": os.getenv("API_VERSION", "7.2.0-elite"),
             "redis": "memory" if redis_client.is_memory_fallback else "connected",
             "firebase": "configured" if firestore_db is not None else "not_configured",
+            "sentry": "enabled" if os.getenv("SENTRY_DSN", "").strip() else "disabled",
+            "degraded": not bool(os.getenv("REDIS_URL", "").strip()),
+        }
+    )
+
+
+@app.get("/health/ready")
+async def ready() -> dict[str, object]:
+    redis_ok = not redis_client.is_memory_fallback
+    firebase_ok = firestore_db is not None
+    return success_payload(
+        {
+            "status": "ready" if firebase_ok else "degraded",
+            "firebase": "configured" if firebase_ok else "not_configured",
+            "redis": "connected" if redis_ok else "memory",
+            "sentry": "enabled" if os.getenv("SENTRY_DSN", "").strip() else "disabled",
         }
     )
 
@@ -210,6 +235,12 @@ ROUTER_MODULES: tuple[str, ...] = (
     "routes.jobs",
     "routes.visual_search",
     "routes.price_alerts",
+    "routes.account",
+    "routes.premium",
+    "routes.saved_items",
+    "routes.devices",
+    "routes.cashback",
+    "routes.review",
 )
 
 

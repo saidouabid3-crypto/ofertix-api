@@ -1,7 +1,8 @@
 from typing import Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 
+from core.public_rate_limit import enforce_public_rate_limit
 from services.ad_revenue_service import AdRevenueService
 
 router = APIRouter(prefix="/ads", tags=["ads"])
@@ -9,12 +10,14 @@ service = AdRevenueService()
 
 
 @router.post("/impression")
-def track_impression(payload: dict):
+def track_impression(payload: dict, request: Request):
+    enforce_public_rate_limit(request, bucket="ads", limit=60, window_seconds=60)
     return service.track_event(payload.get("slot", "unknown"), "impression")
 
 
 @router.post("/click")
-def track_click(payload: dict):
+def track_click(payload: dict, request: Request):
+    enforce_public_rate_limit(request, bucket="ads", limit=60, window_seconds=60)
     return service.track_event(payload.get("slot", "unknown"), "click")
 
 

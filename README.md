@@ -224,6 +224,36 @@ The job body gains a `push` object and keeps the old counters:
 
 `provider` is `record_only` when OneSignal is not configured.
 
+## Launch endpoints added for the app
+
+The phone should stop writing these collections itself. The API is the writer. Firestore rules deny client writes.
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| GET/POST | `/api/favorites` | Bearer | List or save a favorite. Body: `{"productId":"..."}` |
+| DELETE | `/api/favorites/{productId}` | Bearer | Remove a favorite |
+| GET/POST | `/api/watchlist` | Bearer | List or save a watchlist row. Same body |
+| DELETE | `/api/watchlist/{productId}` | Bearer | Remove a watchlist row |
+| POST | `/api/devices/fcm-token` | Bearer | `{"token":"...","platform":"android"}` |
+| GET | `/api/account/export` | Bearer | JSON copy of that person's stored rows |
+| POST | `/api/account/delete` | Bearer | Deletes that person's rows and user document |
+| POST | `/api/premium/google` | Bearer | `{"productId","purchaseToken"}`. 503 until Google Play credentials exist |
+| POST | `/api/premium/apple` | Bearer | `{"productId","receiptData"}`. 503 until Apple credentials exist |
+| GET | `/api/cashback` | no | Always 503 until a real payout provider exists. Do not compute cashback on the phone |
+| GET | `/admin/review?queue=coupons\|stores\|user-deals` | admin | Pending items |
+| POST | `/admin/review/{queue}/{id}` | admin | `{"action":"approve"}` or `reject` |
+| GET | `/health/ready` | no | Firebase, Redis, and Sentry status |
+
+`POST /events/offer-click` with `{"url","store","productId"}` now also returns `affiliateUrl` when `AMAZON_TAG` or `ALIEXPRESS_TRACKING_ID` is set. Coupons and new local stores stay pending until an admin approves them. Mystery box routes return 503 unless `ENABLE_MYSTERY_BOX_REWARDS=true`.
+
+Jobs, all with `X-Job-Secret`:
+
+- `POST /api/jobs/refresh-prices?limit=50`
+- `POST /api/jobs/import-catalog`
+- `POST /api/jobs/backup-firestore` (503 until `BACKUP_GCS_BUCKET` is set)
+
+Barcode scan falls back to Open Food Facts when the code is not in the catalog. That record has no store price.
+
 ## API notes for the Flutter app
 
 No path the app calls was removed or renamed. Response envelopes are unchanged.
@@ -245,6 +275,18 @@ The app already needs `Authorization: Bearer <Firebase ID token>` on protected w
 - `CommunityService.vote`
 
 The legacy path `/api/reels/upload-video` is not implemented. The app's `ReelsUploadService` already tells callers to use `POST /smart-reels/upload`.
+
+## Owner setup before launch
+
+Set these on the host. The API will not invent them.
+
+- `REDIS_URL` so AI limits survive a restart.
+- `SENTRY_DSN` so crashes leave the process log.
+- `BACKUP_GCS_BUCKET` plus a scheduled `POST /api/jobs/backup-firestore`.
+- `GOOGLE_PLAY_PACKAGE_NAME` and `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`, and `APPLE_SHARED_SECRET` plus `APPLE_BUNDLE_ID`, before anyone can buy premium.
+- `AMAZON_TAG` so product opens keep the affiliate tag.
+- `JOB_SECRET`, then cron for `/api/jobs/refresh-prices`, `/api/jobs/import-catalog`, `/api/jobs/check-price-alerts`, and `/api/jobs/backup-firestore`.
+- Deploy `firestore.rules` with `firebase deploy --only firestore:rules`. The phone must stop writing favorites, watchlist, device tokens, ads, and price alerts itself.
 
 ## Security notes
 

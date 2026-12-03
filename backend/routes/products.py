@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from fastapi import APIRouter, HTTPException, Query
 from google.api_core.exceptions import FailedPrecondition
@@ -49,24 +50,39 @@ def _require_catalog() -> None:
 
 def _stream_products(read_limit: int) -> list[dict]:
     _require_catalog()
-    # The visibleToUsers FieldFilter requires a Firestore composite index.
-    # If the index is absent Firestore raises FailedPrecondition; fall back to
-    # a full-collection scan and filter in Python.
-    # Quota/deadline errors propagate so callers get an honest 5xx (or stale
-    # cache) rather than a silent empty list that looks like "no products".
+    # Page by document id so a request is not stuck on the same first slice.
+    # A missing composite index falls back to one unordered page.
+    page_size = 200
+    collected: list = []
+    cursor = None
     try:
-        docs = safe_stream(
-            db.collection("products").where(filter=FieldFilter("visibleToUsers", "==", True)),
-            limit=read_limit,
-            context="products_public",
-        )
+        while len(collected) < read_limit:
+            remaining = read_limit - len(collected)
+            query = (
+                db.collection("products")
+                .where(filter=FieldFilter("visibleToUsers", "==", True))
+                .order_by("__name__")
+            )
+            if cursor is not None:
+                query = query.start_after(cursor)
+            docs = safe_stream(
+                query,
+                limit=min(page_size, remaining),
+                context="products_public",
+            )
+            if not docs:
+                break
+            collected.extend(docs)
+            cursor = docs[-1]
+            if len(docs) < min(page_size, remaining):
+                break
     except FailedPrecondition:
-        docs = safe_stream(
+        collected = safe_stream(
             db.collection("products"),
             limit=read_limit,
             context="products_fallback",
         )
-    return [{"id": doc.id, **(doc.to_dict() or {})} for doc in docs]
+    return [{"id": doc.id, **(doc.to_dict() or {})} for doc in collected[:read_limit]]
 
 
 async def _load_public_product(product_id: str, market: str) -> dict | None:
@@ -164,7 +180,8 @@ async def get_products(
 ):
     market = normalize_market(country)
     limit = min(limit, 40)  # read governor: cap display limit
-    read_limit = min(max(limit * 6, 120), 300)  # cap Firestore reads
+    scan_cap = min(max(int(os.getenv("CATALOG_SCAN_LIMIT", "2000") or 2000), 300), 5000)
+    read_limit = min(max(limit * 6, 120), scan_cap)
     wanted_category = (category or "").strip().lower()
     wanted_store = (store or "").strip().lower()
 
@@ -225,7 +242,8 @@ async def search_products(payload: ProductSearchRequest):
     wanted_category = (payload.category or "").strip().lower()
     wanted_store = (payload.store or "").strip().lower()
     limit = max(1, min(payload.limit, 40))  # read governor: cap display limit
-    read_limit = min(max(limit * 6, 120), 300)  # cap Firestore reads
+    scan_cap = min(max(int(os.getenv("CATALOG_SCAN_LIMIT", "2000") or 2000), 300), 5000)
+    read_limit = min(max(limit * 6, 120), scan_cap)
     sort_mode = payload.sort if payload.sort in (
         "smart", "discount_desc", "price_asc", "price_desc", "newest", "trusted"
     ) else "smart"

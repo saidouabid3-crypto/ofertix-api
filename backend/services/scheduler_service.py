@@ -79,6 +79,29 @@ class SchedulerService:
                 "(set ENABLE_PRICE_ALERT_SCHEDULER=true to enable)"
             )
 
+        if os.getenv("ENABLE_PRICE_REFRESH_SCHEDULER", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            from services.price_refresh_service import refresh_batch
+
+            self._scheduler.add_job(
+                refresh_batch,
+                trigger=IntervalTrigger(hours=_hours("PRICE_REFRESH_INTERVAL_HOURS", 6)),
+                id="price_refresh",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+        if os.getenv("ENABLE_CATALOG_IMPORT_SCHEDULER", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            from importers.impact import import_impact
+
+            self._scheduler.add_job(
+                import_impact,
+                trigger=IntervalTrigger(hours=_hours("CATALOG_IMPORT_INTERVAL_HOURS", 24)),
+                id="catalog_import",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+
         self._scheduler.start()
         logger.info("Scheduler started")
 

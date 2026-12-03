@@ -17,6 +17,7 @@ import httpx
 from bs4 import BeautifulSoup
 from playwright.async_api import Browser, BrowserContext, Page, Route, async_playwright
 
+from core.ssrf import assert_public_http_url
 from schemas.ai_deal_brain import DarkPatternSignal, ExtractedProductResponse, ProductExtractRequest
 
 logger = logging.getLogger(__name__)
@@ -678,7 +679,8 @@ class ScraperService:
         self._cache_lock = asyncio.Lock()
 
     async def extract_product(self, request: ProductExtractRequest) -> ExtractedProductResponse:
-        url = str(request.url)
+        url = assert_public_http_url(str(request.url))
+        request.url = url
         cache_key = self._cache_key(request)
         cached = await self._get_cached(cache_key)
         if cached:

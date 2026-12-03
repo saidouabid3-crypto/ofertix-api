@@ -1,0 +1,88 @@
+rules_version = '2';
+
+// The API uses the Admin SDK and bypasses these rules.
+// Phone clients may read public catalog data and their own private rows.
+// They cannot write collections the API owns, and they cannot grant premium.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function ownsRow() {
+      return signedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    match /products/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /price_history/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /marketplace_items/{id} {
+      allow read: if resource.data.status == 'approved'
+        || (signedIn() && (resource.data.userId == request.auth.uid || resource.data.sellerId == request.auth.uid));
+      allow write: if false;
+    }
+
+    match /smart_reels/{id} {
+      allow read: if resource.data.status == 'approved'
+        || (signedIn() && resource.data.creator_id == request.auth.uid);
+      allow write: if false;
+    }
+
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow write: if false;
+    }
+
+    match /price_alerts/{id} {
+      allow read: if ownsRow();
+      allow write: if false;
+    }
+
+    match /favorites/{id} {
+      allow read: if ownsRow();
+      allow write: if false;
+    }
+
+    match /watchlist/{id} {
+      allow read: if ownsRow();
+      allow write: if false;
+    }
+
+    match /notifications/{id} {
+      allow read: if ownsRow();
+      allow update: if ownsRow()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow create, delete: if false;
+    }
+
+    match /coupons/{id} {
+      allow read: if resource.data.status == 'active';
+      allow write: if false;
+    }
+
+    match /local_stores/{id} {
+      allow read: if resource.data.active == true;
+      allow write: if false;
+    }
+
+    match /local_offers/{id} {
+      allow read: if resource.data.status == 'active';
+      allow write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -397,9 +398,10 @@ def build_discovery_feed(
     """
     market = normalize_market(country)
     seen_set: set[str] = set((seen_ids or [])[:50])
-    # Read governor: was max(300, min(900, limit * 12)) = 480 reads for limit=40.
-    # Reduced to min(200, max(60, limit * 3)) = 120 reads for limit=40 (4x reduction).
-    read_limit = min(200, max(60, limit * 3))
+    # Walk past the first page so a large catalog is not invisible.
+    # Hard ceiling stays in CATALOG_SCAN_LIMIT (default 2000, max 5000).
+    scan_cap = min(max(int(os.getenv("CATALOG_SCAN_LIMIT", "2000") or 2000), 300), 5000)
+    read_limit = min(scan_cap, max(300, limit * 20))
 
     all_products = _fetch_usable_products(market, read_limit)
 

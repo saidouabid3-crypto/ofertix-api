@@ -1,9 +1,10 @@
 import io
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 
 from core.auth import require_active_user, require_user
+from core.public_rate_limit import enforce_public_rate_limit
 from schemas.smart_reel_schema import (
     SmartReelCommentCreate,
     SmartReelCommentOut,
@@ -124,7 +125,8 @@ async def delete_smart_reel(
 
 
 @router.post('/{reel_id}/view')
-async def track_view(reel_id: str):
+async def track_view(reel_id: str, request: Request):
+    enforce_public_rate_limit(request, bucket="reel-view", limit=40, window_seconds=60)
     reel = smart_reel_service.track_view(reel_id)
 
     if not reel:
@@ -145,7 +147,8 @@ async def like_reel(
 
 
 @router.post('/{reel_id}/click')
-async def click_reel(reel_id: str):
+async def click_reel(reel_id: str, request: Request):
+    enforce_public_rate_limit(request, bucket="reel-click", limit=40, window_seconds=60)
     reel = smart_reel_service.click(reel_id)
 
     if not reel:

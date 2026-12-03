@@ -7,6 +7,8 @@ from typing import Any
 from fastapi import APIRouter, Request
 
 from core.firebase import db
+from core.public_rate_limit import enforce_public_rate_limit
+from services.affiliate_link_service import affiliate_url_for
 
 logger = logging.getLogger("ofertix.events")
 
@@ -63,6 +65,7 @@ def _safe_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 @router.post("/{event_name}")
 async def track_event(event_name: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    enforce_public_rate_limit(request, bucket="events", limit=30, window_seconds=60)
     if event_name not in _ALLOWED_EVENTS:
         return {"ok": True, "ignored": True}
 
@@ -73,14 +76,33 @@ async def track_event(event_name: str, payload: dict[str, Any], request: Request
         "createdAt": datetime.now(timezone.utc).isoformat(),
     }
 
+    affiliate = None
+    if event_name == "offer-click":
+        affiliate = affiliate_url_for(
+            str(payload.get("url") or payload.get("affiliateUrl") or ""),
+            store=str(payload.get("store") or ""),
+        )
+
     if db is None:
         logger.debug("analytics event dropped; firebase not configured")
-        return {"ok": True, "stored": False}
+        body = {"ok": True, "stored": False}
+        if affiliate:
+            body["affiliateUrl"] = affiliate
+            body["url"] = affiliate
+        return body
 
     try:
         db.collection("analytics_events").add(event)
     except Exception as exc:
         logger.debug("analytics event dropped: %s", type(exc).__name__)
-        return {"ok": True, "stored": False}
+        body = {"ok": True, "stored": False}
+        if affiliate:
+            body["affiliateUrl"] = affiliate
+            body["url"] = affiliate
+        return body
 
-    return {"ok": True, "stored": True}
+    body = {"ok": True, "stored": True}
+    if affiliate:
+        body["affiliateUrl"] = affiliate
+        body["url"] = affiliate
+    return body
