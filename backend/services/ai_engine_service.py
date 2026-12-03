@@ -36,6 +36,7 @@ from schemas.ai_deal_brain import (
 from services.currency_service import currency_service
 from services.llm_transport import LLMTransportError, llm_transport
 from services.locale_prompt_engine import locale_prompt_engine
+from services.reply_language import resolve_reply_language
 
 logger = logging.getLogger("ofertix.ai.engine")
 
@@ -59,13 +60,22 @@ class AiEngineService:
 
         # Request-body values win over header-derived context for this call.
         locale = get_locale().merged_with(
-            language=request.user.language,
             country=request.user.country,
             currency=request.user.currency,
         )
+        reply_language = resolve_reply_language(
+            {
+                "message": request.product.title,
+                "language": request.user.language,
+            },
+            get_locale(),
+        )
 
         try:
-            system_prompt = locale_prompt_engine.build_global_deal_system_prompt(locale)
+            system_prompt = locale_prompt_engine.build_global_deal_system_prompt(
+                locale,
+                reply_language=reply_language,
+            )
             raw = await llm_transport.complete_json(
                 system_prompt=system_prompt,
                 user_content=json.dumps(payload, ensure_ascii=False),

@@ -14,10 +14,13 @@ from services.llm_transport import (
     LLMTransport,
     LLMTransportError,
     SAFE_DEFAULT_MODELS,
+    assistant_visible_text,
     canonical_role,
     clean_env_value,
+    completion_token_budget,
     configure_http_logging,
     fallback_model,
+    gemini_candidate_text,
     resolve_model,
     truncate_provider_error,
 )
@@ -341,6 +344,69 @@ def test_render_blueprint_uses_gemini_2_5_flash():
     text = blueprint.read_text()
     assert "value: gemini-2.5-flash" in text
     assert "gemini-1.5-flash" not in text
+
+
+def test_gpt_oss_raises_token_budget_and_reads_reasoning_when_content_is_blank(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    assert completion_token_budget("openai/gpt-oss-20b", 700) == 4096
+    assert completion_token_budget("llama-3.3-70b-versatile", 700) == 700
+    assert assistant_visible_text(
+        {"content": '{"summary": ""}', "reasoning": '{"summary": "Hola"}'}
+    ) == '{"summary": "Hola"}'
+    assert assistant_visible_text({"content": [{"type": "text", "text": "hola"}]}) == "hola"
+    assert gemini_candidate_text(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"text": "thinking", "thought": True},
+                            {"text": '{"summary": "مرحبا"}'},
+                        ]
+                    }
+                }
+            ]
+        }
+    ) == '{"summary": "مرحبا"}'
+
+    _clear_ai_env(monkeypatch)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-oss")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("AI_PROVIDER", "groq")
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        seen.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "reasoning": '{"summary": "Bonjour"}',
+                        }
+                    }
+                ]
+            },
+        )
+
+    _scripted_client(monkeypatch, handler)
+    transport = LLMTransport()
+    text = asyncio.run(
+        transport.complete_text(
+            system_prompt="sys",
+            user_content="bonjour",
+            provider_role="fast",
+            max_tokens=700,
+        )
+    )
+    assert seen[0]["model"] == "openai/gpt-oss-20b"
+    assert seen[0]["max_tokens"] == 4096
+    assert seen[0]["reasoning_effort"] == "low"
+    assert text == '{"summary": "Bonjour"}'
 
 
 def test_unrelated_400_is_not_retried_with_another_model(monkeypatch: pytest.MonkeyPatch):

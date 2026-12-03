@@ -14,6 +14,7 @@ exponential backoff with jitter, and raising a single typed error
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import random
@@ -181,6 +182,130 @@ def truncate_provider_error(text: str, *, secrets: tuple[str, ...] = (), limit: 
     return flattened[:limit]
 
 
+# GPT-OSS counts reasoning against max_tokens. A 700-1600 budget often
+# returns a JSON object whose summary is empty because the answer never
+# left the reasoning trace.
+_REASONING_TOKEN_FLOOR = 4096
+_USER_FACING_JSON_KEYS = (
+    "summary",
+    "brutalTruth",
+    "answer",
+    "recommendation",
+    "message",
+    "title",
+    "oneLine",
+    "explanation",
+    "reasons",
+    "risks",
+    "suggestions",
+    "buyingTips",
+)
+
+
+def uses_reasoning_budget(model: str) -> bool:
+    return "gpt-oss" in (model or "").lower()
+
+
+def completion_token_budget(model: str, max_tokens: int | None) -> int | None:
+    if not uses_reasoning_budget(model):
+        return max_tokens
+    if max_tokens is None:
+        return _REASONING_TOKEN_FLOOR
+    return max(int(max_tokens), _REASONING_TOKEN_FLOOR)
+
+
+def _coerce_content(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                coerced = _coerce_content(text)
+                if coerced.strip():
+                    parts.append(coerced)
+        return "\n".join(parts)
+    if isinstance(value, dict):
+        text = value.get("text") or value.get("content")
+        if text is not None:
+            return _coerce_content(text)
+    return ""
+
+
+def _user_facing_json_is_blank(text: str) -> bool:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return False
+    try:
+        data = json.loads(text[start : end + 1])
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+
+    def _filled(value: Any) -> bool:
+        if isinstance(value, str):
+            return bool(value.strip())
+        if isinstance(value, list):
+            return any(_filled(item) for item in value)
+        if isinstance(value, dict):
+            return any(_filled(item) for item in value.values())
+        return False
+
+    return not any(_filled(data.get(key)) for key in _USER_FACING_JSON_KEYS)
+
+
+def assistant_visible_text(message: Any) -> str:
+    """Text the user should see.
+
+    Reasoning models sometimes leave ``content`` empty, or fill the JSON
+    skeleton with blank strings, while the answer sits in ``reasoning``.
+    """
+    if not isinstance(message, dict):
+        return ""
+    content = _coerce_content(message.get("content"))
+    reasoning = ""
+    for key in ("reasoning", "reasoning_content", "reasoning_text"):
+        reasoning = _coerce_content(message.get(key))
+        if reasoning.strip():
+            break
+    if not content.strip():
+        return reasoning
+    if (
+        reasoning.strip()
+        and _user_facing_json_is_blank(content)
+        and not _user_facing_json_is_blank(reasoning)
+    ):
+        return reasoning
+    return content
+
+
+def gemini_candidate_text(data: dict[str, Any]) -> str:
+    parts = data["candidates"][0]["content"]["parts"]
+    visible: list[str] = []
+    thoughts: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        text = str(part.get("text") or "").strip()
+        if not text:
+            continue
+        if part.get("thought") is True:
+            thoughts.append(text)
+        else:
+            visible.append(text)
+    chosen = visible or thoughts
+    if not chosen:
+        raise KeyError("text")
+    return "\n".join(chosen)
+
+
 def is_missing_model(status_code: int, body: str) -> bool:
     if status_code == 404:
         return True
@@ -241,9 +366,14 @@ class LLMProvider(ABC):
         if self.name == "gemini":
             return body
         payload = {**body, "model": self.model}
-        if self.name == "groq" and "gpt-oss" in self.model:
-            # GPT-OSS spends completion tokens on reasoning. Low effort keeps
-            # JSON answers inside the caller's max_tokens budget.
+        if self.name == "groq" and uses_reasoning_budget(self.model):
+            # Recomputed on the model actually sent, including a 404 retry
+            # that switches a small Llama budget onto GPT-OSS.
+            requested = payload.get("max_tokens")
+            payload["max_tokens"] = completion_token_budget(
+                self.model,
+                requested if isinstance(requested, int) else None,
+            )
             payload.setdefault("reasoning_effort", "low")
         return payload
 
@@ -344,9 +474,12 @@ class LLMProvider(ABC):
         data = await self._post_json(body)
 
         try:
-            return str(data["choices"][0]["message"]["content"])
+            text = assistant_visible_text(data["choices"][0]["message"])
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMTransportError(f"{self.name}: malformed visual payload") from exc
+        if not text.strip():
+            raise LLMTransportError(f"{self.name}: malformed visual payload")
+        return text
 
     async def complete(
         self,
@@ -363,17 +496,21 @@ class LLMProvider(ABC):
         }
         if json_mode:
             body["response_format"] = {"type": "json_object"}
-        if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+        budget = completion_token_budget(self.model, max_tokens)
+        if budget is not None:
+            body["max_tokens"] = budget
 
         data = await self._post_json(body)
 
         try:
-            return str(data["choices"][0]["message"]["content"])
+            text = assistant_visible_text(data["choices"][0]["message"])
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMTransportError(
                 f"{self.name}: malformed completion payload"
             ) from exc
+        if not text.strip():
+            raise LLMTransportError(f"{self.name}: malformed completion payload")
+        return text
 
 
 class OpenAIProvider(LLMProvider):
@@ -474,7 +611,7 @@ class GeminiProvider(LLMProvider):
         data = await self._post_json(body)
 
         try:
-            return str(data["candidates"][0]["content"]["parts"][0]["text"])
+            return gemini_candidate_text(data)
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMTransportError(f"{self.name}: malformed visual payload") from exc
 
@@ -527,7 +664,7 @@ class GeminiProvider(LLMProvider):
         data = await self._post_json(body)
 
         try:
-            return str(data["candidates"][0]["content"]["parts"][0]["text"])
+            return gemini_candidate_text(data)
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMTransportError(
                 f"{self.name}: malformed completion payload"
