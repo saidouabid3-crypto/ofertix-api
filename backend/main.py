@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from core.api_envelope import ApiEnvelopeMiddleware, error_payload, success_payload
 from core.ai_rate_limit import ai_quota_exceeded_response
+from core.firebase import FirestoreNotConfigured, db as firestore_db
 from core.middleware import LocaleMiddleware
 from core.redis_client import redis_client
 from services.scheduler_service import scheduler_service
@@ -31,19 +32,38 @@ logger = logging.getLogger("ofertix")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Ofertix API starting")
+    if "*" in origins:
+        logger.warning(
+            "CORS allows every origin. Set CORS_ALLOW_ORIGINS to an explicit list before exposing a browser client."
+        )
     redis_client.connect()
     if os.getenv("ENABLE_PRODUCT_SYNC_WORKER", "true").strip().lower() in {"1", "true", "yes", "on"}:
-        scheduler_service.start()
+        try:
+            scheduler_service.start()
+        except Exception:
+            logger.exception("Scheduler failed to start; API will keep serving without background jobs")
     yield
     scheduler_service.shutdown()
     redis_client.close()
     logger.info("Ofertix API stopping")
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+_docs_enabled = _env_flag("ENABLE_API_DOCS", True)
+
 app = FastAPI(
     title=os.getenv("API_TITLE", "Ofertix API"),
     version=os.getenv("API_VERSION", "7.2.0-elite"),
     lifespan=lifespan,
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
 )
 
 
@@ -112,6 +132,18 @@ except ImportError:
     pass  # google-cloud-firestore not installed; safe to skip
 
 
+@app.exception_handler(FirestoreNotConfigured)
+async def firestore_not_configured_handler(request: Request, exc: FirestoreNotConfigured):
+    logger.error("Firestore is not configured for %s", request.url.path)
+    return JSONResponse(
+        status_code=503,
+        content=error_payload(
+            "Ofertix data service is not configured.",
+            data={"code": "FIREBASE_NOT_CONFIGURED", "path": request.url.path, "retryable": False},
+        ),
+    )
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.exception("Unhandled error at %s: %s", request.url.path, exc)
@@ -146,6 +178,7 @@ async def health() -> dict[str, object]:
             "service": "ofertix-api",
             "version": os.getenv("API_VERSION", "7.2.0-elite"),
             "redis": "memory" if redis_client.is_memory_fallback else "connected",
+            "firebase": "configured" if firestore_db is not None else "not_configured",
         }
     )
 

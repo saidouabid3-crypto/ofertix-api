@@ -6,8 +6,9 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
+from core.firebase import db
 from services.catalog_edge_cache import (
     catalog_cache,
     HOME_FEED_FRESH_TTL,
@@ -87,6 +88,9 @@ async def home_feed(
     variant: str = Query('', description='Feed variant / refresh token (1-12 alphanumeric)'),
     seenIds: str = Query('', description='Comma-separated product IDs seen recently (max 50)'),
 ):
+    if db is None:
+        raise HTTPException(status_code=503, detail="Catalog is temporarily unavailable")
+
     day = _day_seed()
     v = _bound_variant(variant, country=country, day=day)
 

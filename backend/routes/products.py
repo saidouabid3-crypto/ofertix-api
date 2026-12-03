@@ -5,7 +5,7 @@ import asyncio
 from fastapi import APIRouter, HTTPException, Query
 from google.api_core.exceptions import FailedPrecondition
 from google.cloud.firestore_v1.base_query import FieldFilter
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from core.firebase import db
 from core.market_config import normalize_market, SUPPORTED_MARKETS
@@ -27,22 +27,28 @@ from services.smart_search_service import rank_search_results
 
 
 class ProductSearchRequest(BaseModel):
-    query: str = ""
-    country: str = "es"
-    category: str | None = None
-    limit: int = 30
+    query: str = Field(default="", max_length=200)
+    country: str = Field(default="es", max_length=8)
+    category: str | None = Field(default=None, max_length=80)
+    limit: int = Field(default=30, ge=1, le=40)
     # New optional fields (Batch 14B) — all backward-compatible
-    store: str | None = None
-    minPrice: float | None = None
-    maxPrice: float | None = None
-    minDiscount: int | None = None
+    store: str | None = Field(default=None, max_length=80)
+    minPrice: float | None = Field(default=None, ge=0, le=1_000_000)
+    maxPrice: float | None = Field(default=None, ge=0, le=1_000_000)
+    minDiscount: int | None = Field(default=None, ge=0, le=100)
     trustedOnly: bool = False
-    sort: str = "smart"
+    sort: str = Field(default="smart", max_length=32)
 
 router = APIRouter()
 
 
+def _require_catalog() -> None:
+    if db is None:
+        raise HTTPException(status_code=503, detail="Catalog is temporarily unavailable")
+
+
 def _stream_products(read_limit: int) -> list[dict]:
+    _require_catalog()
     # The visibleToUsers FieldFilter requires a Firestore composite index.
     # If the index is absent Firestore raises FailedPrecondition; fall back to
     # a full-collection scan and filter in Python.
@@ -65,6 +71,7 @@ def _stream_products(read_limit: int) -> list[dict]:
 
 async def _load_public_product(product_id: str, market: str) -> dict | None:
     """Load one product through the same public preparation as Product Details."""
+    _require_catalog()
     config = await asyncio.to_thread(load_catalog_config)
 
     def _prepare(raw: dict) -> dict | None:

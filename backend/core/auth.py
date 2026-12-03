@@ -90,13 +90,17 @@ async def require_active_user(authorization: str | None = Header(default=None)) 
     return user
 
 
-async def require_admin(authorization: str | None = Header(default=None)) -> dict:
-    user = require_user(authorization)
-    uid = user.get("uid") or ""
+async def is_admin_user(user: dict) -> bool:
+    """True when the Firebase user is an admin via env allow-list or Firestore role."""
     email = user.get("email") or ""
     if _is_admin_from_env(email):
-        return user
-    is_admin = await asyncio.to_thread(_is_admin_from_firestore_sync, uid)
-    if is_admin:
+        return True
+    uid = user.get("uid") or ""
+    return await asyncio.to_thread(_is_admin_from_firestore_sync, uid)
+
+
+async def require_admin(authorization: str | None = Header(default=None)) -> dict:
+    user = require_user(authorization)
+    if await is_admin_user(user):
         return user
     raise HTTPException(status_code=403, detail="Admin access required")

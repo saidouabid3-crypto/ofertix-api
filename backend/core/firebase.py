@@ -63,3 +63,23 @@ def _initialize_firebase() -> firestore.Client | None:
 
 
 db = _initialize_firebase()
+
+
+class FirestoreNotConfigured(RuntimeError):
+    """Raised when a route needs Firestore but credentials are not configured."""
+
+
+class UnavailableCollection:
+    """Stand-in collection so routers can import before credentials exist."""
+
+    def __getattr__(self, name: str):
+        raise FirestoreNotConfigured(
+            "Firebase is not configured. Set FIREBASE_CREDENTIALS_JSON or FIREBASE_KEY_PATH."
+        )
+
+
+def get_collection(name: str):
+    """Return a Firestore collection, or a stub that fails with a clear error."""
+    if db is None:
+        return UnavailableCollection()
+    return db.collection(name)

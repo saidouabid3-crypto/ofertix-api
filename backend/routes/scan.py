@@ -175,5 +175,5 @@ async def scan_product(request: ScanRequest, http_request: Request) -> Any:
             status_code=500,
             code="SCAN_LOOKUP_FAILED",
             message_id="scan_failed",
-            detail=str(exc),
+            detail="SCAN_LOOKUP_FAILED",
         )

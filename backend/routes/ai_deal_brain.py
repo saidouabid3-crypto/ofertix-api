@@ -35,7 +35,7 @@ async def extract_url(
             status_code=502,
             code="EXTRACT_URL_FAILED",
             message_id="bad_data",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
         )
 
 
@@ -60,7 +60,7 @@ async def analyze_global(
             status_code=503,
             code=exc.code,
             message_id="ai_unavailable",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
             extra_meta={"providers": exc.providers, "role": exc.role or "premium"},
         )
     except Exception as exc:  # noqa: BLE001
@@ -69,7 +69,7 @@ async def analyze_global(
             status_code=500,
             code="ANALYZE_GLOBAL_FAILED",
             message_id="ai_timeout",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
         )
 
 
@@ -87,7 +87,7 @@ async def negotiate(
             status_code=503,
             code=exc.code,
             message_id="ai_unavailable",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
             extra_meta={"providers": exc.providers, "role": exc.role or "premium"},
         )
     except Exception as exc:  # noqa: BLE001
@@ -96,7 +96,7 @@ async def negotiate(
             status_code=503,
             code="NEGOTIATE_FAILED",
             message_id="ai_unavailable",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
         )
 
 
@@ -115,7 +115,7 @@ async def analyze_url(
             status_code=502,
             code="ANALYZE_URL_EXTRACT_FAILED",
             message_id="bad_data",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
         )
 
     analysis_request = AnalyzeGlobalRequest(
@@ -135,7 +135,7 @@ async def analyze_url(
             status_code=503,
             code=exc.code,
             message_id="ai_unavailable",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
             extra_meta={"providers": exc.providers, "role": exc.role or "premium"},
         )
     except Exception as exc:  # noqa: BLE001
@@ -144,5 +144,5 @@ async def analyze_url(
             status_code=500,
             code="ANALYZE_URL_FAILED",
             message_id="ai_timeout",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
         )

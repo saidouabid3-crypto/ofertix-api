@@ -150,7 +150,7 @@ class AiDealBrainProService:
             else exc.code,
             "message": "AI provider is not configured."
             if exc.code == "AI_PROVIDER_NOT_CONFIGURED"
-            else str(exc),
+            else "The AI service is busy right now. Please try again in a moment.",
             "providerRole": exc.role or role,
             "attemptedProviders": exc.providers,
         }

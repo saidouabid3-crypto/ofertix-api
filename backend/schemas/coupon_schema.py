@@ -19,7 +19,22 @@ class CouponCreate(BaseModel):
     @field_validator('title', 'code', 'store', 'country', 'currency')
     @classmethod
     def clean_text(cls, value: str):
-        return value.strip()
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError('must not be blank')
+        return cleaned
+
+    @field_validator('source_url')
+    @classmethod
+    def http_source_url(cls, value: Optional[str]):
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not cleaned.lower().startswith(('http://', 'https://')):
+            raise ValueError('source_url must start with http:// or https://')
+        return cleaned[:700]
 
 
 class CouponOut(BaseModel):

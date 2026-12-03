@@ -2,14 +2,14 @@ from datetime import datetime
 from typing import Optional
 from uuid import uuid4
 
-from core.firebase import db
+from core.firebase import get_collection
 
 
 class CouponRepository:
     COLLECTION = 'coupons'
 
     def __init__(self):
-        self.collection = db.collection(self.COLLECTION)
+        self.collection = get_collection(self.COLLECTION)
 
     def create(self, data: dict) -> dict:
         now = datetime.utcnow().isoformat()

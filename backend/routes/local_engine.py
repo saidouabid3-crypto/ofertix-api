@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from math import asin, cos, radians, sin, sqrt
 from typing import Any, Dict, List, Optional
@@ -9,7 +10,9 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from core.auth import optional_user, require_active_user, require_admin, require_user
+from core.auth import require_active_user, require_admin
+
+logger = logging.getLogger("ofertix.local")
 
 router = APIRouter(tags=["ofertix-local"])
 
@@ -27,21 +30,21 @@ def _distance_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
 
 
 class LocalStorePayload(BaseModel):
-    id: Optional[str] = None
-    name: str = Field(min_length=1)
-    description: str = ""
-    logo: str = ""
-    cover_image: str = ""
-    category: str = "general"
-    address: str = ""
-    city: str = ""
-    country_code: str = "es"
-    latitude: float = 0
-    longitude: float = 0
-    phone: str = ""
-    whatsapp: str = ""
-    website: str = ""
-    merchant_id: str = ""
+    id: Optional[str] = Field(default=None, max_length=80)
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=2000)
+    logo: str = Field(default="", max_length=500)
+    cover_image: str = Field(default="", max_length=500)
+    category: str = Field(default="general", max_length=80)
+    address: str = Field(default="", max_length=240)
+    city: str = Field(default="", max_length=120)
+    country_code: str = Field(default="es", max_length=8)
+    latitude: float = Field(default=0, ge=-90, le=90)
+    longitude: float = Field(default=0, ge=-180, le=180)
+    phone: str = Field(default="", max_length=40)
+    whatsapp: str = Field(default="", max_length=40)
+    website: str = Field(default="", max_length=500)
+    merchant_id: str = Field(default="", max_length=128)
     verified: bool = False
     featured: bool = False
     active: bool = True
@@ -49,26 +52,26 @@ class LocalStorePayload(BaseModel):
 
 
 class LocalOfferPayload(BaseModel):
-    id: Optional[str] = None
-    store_id: str = ""
-    store_name: str = ""
-    title: str = Field(min_length=1)
-    description: str = ""
-    image: str = ""
-    category: str = "general"
-    old_price: float = 0
-    new_price: float = Field(ge=0)
-    currency: str = "EUR"
-    discount_percent: int = 0
-    city: str = ""
-    country_code: str = "es"
-    latitude: float = 0
-    longitude: float = 0
-    whatsapp: str = ""
+    id: Optional[str] = Field(default=None, max_length=80)
+    store_id: str = Field(default="", max_length=80)
+    store_name: str = Field(default="", max_length=160)
+    title: str = Field(min_length=1, max_length=180)
+    description: str = Field(default="", max_length=2000)
+    image: str = Field(default="", max_length=500)
+    category: str = Field(default="general", max_length=80)
+    old_price: float = Field(default=0, ge=0, le=1_000_000)
+    new_price: float = Field(ge=0, le=1_000_000)
+    currency: str = Field(default="EUR", min_length=3, max_length=3)
+    discount_percent: int = Field(default=0, ge=0, le=100)
+    city: str = Field(default="", max_length=120)
+    country_code: str = Field(default="es", max_length=8)
+    latitude: float = Field(default=0, ge=-90, le=90)
+    longitude: float = Field(default=0, ge=-180, le=180)
+    whatsapp: str = Field(default="", max_length=40)
     status: str = "pending"
-    source: str = "merchant"
-    starts_at: Optional[str] = None
-    ends_at: Optional[str] = None
+    source: str = Field(default="merchant", max_length=40)
+    starts_at: Optional[str] = Field(default=None, max_length=40)
+    ends_at: Optional[str] = Field(default=None, max_length=40)
 
 
 class _LocalRepository:
@@ -95,29 +98,47 @@ class _LocalRepository:
     def list_stores(
         self,
         *,
-        country: str = "es",
+        country: Optional[str] = "es",
         city: Optional[str] = None,
         featured: Optional[bool] = None,
         limit: int = 30,
     ) -> List[Dict[str, Any]]:
+        country_code = (country or "").strip().lower() or None
         collection = self._collection("local_stores")
         if collection is not None:
-            query = collection.where("country_code", "==", country.lower()).where("active", "==", True)
-            if city:
-                query = query.where("city", "==", city)
-            if featured is not None:
-                query = query.where("featured", "==", featured)
-            docs = query.limit(limit).stream()
-            return [self._with_id(doc.id, doc.to_dict()) for doc in docs]
-        values = [
-            s for s in self._stores.values()
-            if s.get("active", True) and s.get("country_code", "es") == country.lower()
-        ]
+            try:
+                return self._query_stores(collection, country_code, city, featured, limit)
+            except Exception:
+                logger.warning("local store query failed; filtering a smaller scan", exc_info=True)
+                docs = collection.where("active", "==", True).limit(max(limit, 200)).stream()
+                items = [self._with_id(doc.id, doc.to_dict()) for doc in docs]
+                return self._filter_places(items, country_code, city, featured)[:limit]
+        values = [s for s in self._stores.values() if s.get("active", True)]
+        return self._filter_places(values, country_code, city, featured)[:limit]
+
+    def _query_stores(self, collection, country_code, city, featured, limit):
+        query = collection.where("active", "==", True)
+        if country_code:
+            query = query.where("country_code", "==", country_code)
         if city:
-            values = [s for s in values if s.get("city") == city]
+            query = query.where("city", "==", city)
         if featured is not None:
-            values = [s for s in values if bool(s.get("featured")) == featured]
-        return values[:limit]
+            query = query.where("featured", "==", featured)
+        docs = query.limit(limit).stream()
+        return [self._with_id(doc.id, doc.to_dict()) for doc in docs]
+
+    @staticmethod
+    def _filter_places(items, country_code, city, featured, *, status: Optional[str] = None):
+        values = list(items)
+        if country_code:
+            values = [item for item in values if str(item.get("country_code") or "es").lower() == country_code]
+        if city:
+            values = [item for item in values if item.get("city") == city]
+        if featured is not None:
+            values = [item for item in values if bool(item.get("featured")) == featured]
+        if status:
+            values = [item for item in values if item.get("status") == status]
+        return values
 
     def nearby_stores(
         self,
@@ -128,7 +149,7 @@ class _LocalRepository:
         category: Optional[str],
         limit: int,
     ) -> List[Dict[str, Any]]:
-        stores = self.list_stores(limit=500)
+        stores = self.list_stores(country=None, limit=500)
         ranked: List[Dict[str, Any]] = []
         for store in stores:
             store_lat = float(store.get("latitude") or 0)
@@ -154,21 +175,42 @@ class _LocalRepository:
             raise HTTPException(status_code=404, detail="Store not found")
         return self._stores[store_id]
 
+    def _existing_record(self, collection_name: str, memory: Dict[str, Dict[str, Any]], doc_id: str) -> Optional[Dict[str, Any]]:
+        if not doc_id:
+            return None
+        collection = self._collection(collection_name)
+        if collection is not None:
+            doc = collection.document(doc_id).get()
+            if not doc.exists:
+                return None
+            return doc.to_dict() or {}
+        return memory.get(doc_id)
+
     def save_store(self, payload: LocalStorePayload, merchant_id: str) -> Dict[str, Any]:
-        store_id = payload.id or f"store_{uuid4().hex[:16]}"
+        store_id = (payload.id or "").strip() or f"store_{uuid4().hex[:16]}"
+        existing = self._existing_record("local_stores", self._stores, store_id if payload.id else "")
+        if existing is not None and str(existing.get("merchant_id") or "") != merchant_id:
+            raise HTTPException(status_code=403, detail="You cannot edit this store")
         data = payload.model_dump(exclude={"id"})
+        hours = data.get("opening_hours") or {}
+        if not isinstance(hours, dict):
+            hours = {}
         data.update({
             "id": store_id,
-            "merchant_id": merchant_id or data.get("merchant_id") or "anonymous",
-            "country_code": data.get("country_code", "es").lower(),
-            "views": 0,
-            "offer_count": 0,
-            "created_at": _now(),
+            "merchant_id": merchant_id,
+            "country_code": str(data.get("country_code") or "es").lower()[:8],
+            "opening_hours": {str(key)[:20]: str(value)[:40] for key, value in list(hours.items())[:14]},
+            "verified": bool(existing.get("verified")) if existing else False,
+            "featured": bool(existing.get("featured")) if existing else False,
+            "views": int(existing.get("views") or 0) if existing else 0,
+            "offer_count": int(existing.get("offer_count") or 0) if existing else 0,
+            "active": bool(data.get("active", True)),
+            "created_at": (existing or {}).get("created_at") or _now(),
             "updated_at": _now(),
         })
         collection = self._collection("local_stores")
         if collection is not None:
-            collection.document(store_id).set(data, merge=True)
+            collection.document(store_id).set(data, merge=existing is not None)
         self._stores[store_id] = data
         return data
 
@@ -176,25 +218,31 @@ class _LocalRepository:
         self,
         *,
         status: Optional[str] = "active",
-        country: str = "es",
+        country: Optional[str] = "es",
         city: Optional[str] = None,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
+        country_code = (country or "").strip().lower() or None
         collection = self._collection("local_offers")
         if collection is not None:
-            query = collection.where("country_code", "==", country.lower())
-            if status:
-                query = query.where("status", "==", status)
-            if city:
-                query = query.where("city", "==", city)
-            docs = query.limit(limit).stream()
-            return [self._with_id(doc.id, doc.to_dict()) for doc in docs]
-        values = [o for o in self._offers.values() if o.get("country_code", "es") == country.lower()]
-        if status:
-            values = [o for o in values if o.get("status") == status]
-        if city:
-            values = [o for o in values if o.get("city") == city]
-        return values[:limit]
+            try:
+                query = collection
+                if country_code:
+                    query = query.where("country_code", "==", country_code)
+                if status:
+                    query = query.where("status", "==", status)
+                if city:
+                    query = query.where("city", "==", city)
+                docs = query.limit(limit).stream()
+                return [self._with_id(doc.id, doc.to_dict()) for doc in docs]
+            except Exception:
+                logger.warning("local offer query failed; filtering a smaller scan", exc_info=True)
+                base = collection.where("status", "==", status).limit(max(limit, 200)) if status else collection.limit(max(limit, 200))
+                docs = base.stream()
+                items = [self._with_id(doc.id, doc.to_dict()) for doc in docs]
+                return self._filter_places(items, country_code, city, None, status=status)[:limit]
+        values = list(self._offers.values())
+        return self._filter_places(values, country_code, city, None, status=status)[:limit]
 
     def nearby_offers(
         self,
@@ -205,7 +253,7 @@ class _LocalRepository:
         category: Optional[str],
         limit: int,
     ) -> List[Dict[str, Any]]:
-        offers = self.list_offers(limit=500)
+        offers = self.list_offers(status="active", country=None, limit=500)
         ranked: List[Dict[str, Any]] = []
         for offer in offers:
             offer_lat = float(offer.get("latitude") or 0)
@@ -237,26 +285,30 @@ class _LocalRepository:
         ]
 
     def save_offer(self, payload: LocalOfferPayload, merchant_id: str) -> Dict[str, Any]:
-        offer_id = payload.id or f"offer_{uuid4().hex[:16]}"
+        offer_id = (payload.id or "").strip() or f"offer_{uuid4().hex[:16]}"
+        existing = self._existing_record("local_offers", self._offers, offer_id if payload.id else "")
+        if existing is not None and str(existing.get("merchant_id") or "") != merchant_id:
+            raise HTTPException(status_code=403, detail="You cannot edit this offer")
         data = payload.model_dump(exclude={"id"})
-        if data["discount_percent"] <= 0 and data["old_price"] > data["new_price"] > 0:
-            data["discount_percent"] = round(
-                ((data["old_price"] - data["new_price"]) / data["old_price"]) * 100
-            )
+        discount = int(data.get("discount_percent") or 0)
+        if discount <= 0 and data["old_price"] > data["new_price"] > 0:
+            discount = round(((data["old_price"] - data["new_price"]) / data["old_price"]) * 100)
+        data["discount_percent"] = max(0, min(discount, 100))
         data.update({
             "id": offer_id,
-            "merchant_id": merchant_id or "anonymous",
-            "country_code": data.get("country_code", "es").lower(),
+            "merchant_id": merchant_id,
+            "country_code": str(data.get("country_code") or "es").lower()[:8],
+            "status": "pending",
             "risk_level": self._risk_level(data),
             "risk_score": self._risk_score(data),
-            "views": 0,
-            "clicks": 0,
-            "created_at": _now(),
+            "views": int(existing.get("views") or 0) if existing else 0,
+            "clicks": int(existing.get("clicks") or 0) if existing else 0,
+            "created_at": (existing or {}).get("created_at") or _now(),
             "updated_at": _now(),
         })
         collection = self._collection("local_offers")
         if collection is not None:
-            collection.document(offer_id).set(data, merge=True)
+            collection.document(offer_id).set(data, merge=existing is not None)
         self._offers[offer_id] = data
         return data
 
@@ -287,10 +339,12 @@ class _LocalRepository:
             if not doc.exists:
                 raise HTTPException(status_code=404, detail="Offer not found")
             data = self._with_id(offer_id, doc.to_dict())
+            if str(data.get("status") or "") != "active":
+                raise HTTPException(status_code=404, detail="Offer not found")
             data["clicks"] = int(data.get("clicks") or 0) + 1
             doc_ref.set({"clicks": data["clicks"], "updated_at": _now()}, merge=True)
             return data
-        if offer_id not in self._offers:
+        if offer_id not in self._offers or str(self._offers[offer_id].get("status") or "") != "active":
             raise HTTPException(status_code=404, detail="Offer not found")
         self._offers[offer_id]["clicks"] = int(self._offers[offer_id].get("clicks") or 0) + 1
         return self._offers[offer_id]
@@ -324,12 +378,6 @@ class _LocalRepository:
 
 
 repo = _LocalRepository()
-
-
-def _uid_from_user(current_user: dict | None) -> str:
-    if current_user and current_user.get("uid"):
-        return current_user["uid"]
-    return "anonymous"
 
 
 def _required_uid(current_user: dict) -> str:
@@ -423,9 +471,9 @@ async def click_local_offer(offer_id: str):
 # ---------------------------------------------------------------------------
 
 @router.get("/api/merchant/stores")
-async def merchant_stores(current_user: dict | None = Depends(optional_user)):
-    merchant = _uid_from_user(current_user)
-    all_stores = await asyncio.to_thread(repo.list_stores, limit=100)
+async def merchant_stores(current_user: dict = Depends(require_active_user)):
+    merchant = _required_uid(current_user)
+    all_stores = await asyncio.to_thread(repo.list_stores, country=None, limit=100)
     return {"items": [s for s in all_stores if s.get("merchant_id") == merchant]}
 
 
@@ -440,9 +488,9 @@ async def create_merchant_store(
 
 
 @router.get("/api/merchant/offers")
-async def merchant_offers(current_user: dict | None = Depends(optional_user)):
-    merchant = _uid_from_user(current_user)
-    all_offers = await asyncio.to_thread(repo.list_offers, status=None, limit=100)
+async def merchant_offers(current_user: dict = Depends(require_active_user)):
+    merchant = _required_uid(current_user)
+    all_offers = await asyncio.to_thread(repo.list_offers, status=None, country=None, limit=100)
     return {"items": [o for o in all_offers if o.get("merchant_id") == merchant]}
 
 

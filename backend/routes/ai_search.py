@@ -44,7 +44,7 @@ async def _run_pro_max(payload: dict, mode: str, role: str):
             content={
                 "success": False,
                 "error": "AI_RESPONSE_FAILED",
-                "message": str(exc),
+                "message": "The AI service is busy right now. Please try again in a moment.",
                 "providerRole": role,
                 "attemptedProviders": [],
             },
@@ -117,7 +117,7 @@ async def ai_recommendations(
             status_code=503,
             code=exc.code,
             message_id="ai_unavailable",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
             extra_meta={"providers": exc.providers, "role": exc.role or "fast"},
         )
     except Exception as exc:  # noqa: BLE001
@@ -126,7 +126,7 @@ async def ai_recommendations(
             status_code=503,
             code="AI_RECOMMENDATIONS_FAILED",
             message_id="ai_unavailable",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
         )
 
 
@@ -155,7 +155,7 @@ async def ai_search(
             status_code=503,
             code=exc.code,
             message_id="ai_unavailable",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
             extra_meta={"providers": exc.providers, "role": exc.role or "fast"},
         )
     except Exception as exc:  # noqa: BLE001
@@ -164,7 +164,7 @@ async def ai_search(
             status_code=503,
             code="AI_SEARCH_FAILED",
             message_id="ai_unavailable",
-            detail=str(exc),
+            detail=getattr(exc, "code", None) or "REQUEST_FAILED",
         )
 
 
@@ -200,13 +200,13 @@ async def ai_search_stream(
                 {
                     "type": "error",
                     "code": exc.code,
-                    "message": str(exc),
+                    "message": "The AI service is busy right now. Please try again in a moment.",
                     "providers": exc.providers,
                     "role": exc.role or "fast",
                 }
             ) + "\n"
         except Exception as exc:  # noqa: BLE001
             logger.exception("ai_search_stream failed: %s", exc)
-            yield json.dumps({"type": "error", "message": str(exc)}) + "\n"
+            yield json.dumps({"type": "error", "message": "The AI service is busy right now. Please try again in a moment."}) + "\n"
 
     return StreamingResponse(event_generator(), media_type="application/x-ndjson")
