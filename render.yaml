@@ -105,7 +105,7 @@ services:
       - key: OPENROUTER_APP_NAME
         value: Ofertix
       - key: GEMINI_MODEL
-        value: gemini-1.5-flash
+        value: gemini-2.5-flash
       - key: SENTRY_TRACES_SAMPLE_RATE
         value: "0"
 
