@@ -318,6 +318,19 @@ def _take_pool(
     return out
 
 
+def _real_discount_ratio(item: dict[str, Any]) -> float:
+    """Share of a real original price above the current price. Never invent one."""
+    old = _number(item.get('oldPrice') or item.get('originalPrice') or item.get('original_price'))
+    new = _number(item.get('newPrice') or item.get('price'))
+    if old > new > 0:
+        return (old - new) / old
+    return 0.0
+
+
+def _newest_stamp(item: dict[str, Any]) -> str:
+    return str(item.get('createdAt') or item.get('updatedAt') or item.get('importedAt') or '')
+
+
 def _take_from_pools(
     pools: list[list[dict[str, Any]]],
     used: set[str],
@@ -441,10 +454,11 @@ def build_discovery_feed(
     trust_ok = [p for p in ranked if str(p.get('trustStatus') or '').lower() in ('trusted', 'ok')]
 
     high_discount = sorted(
-        [p for p in ranked if _number(p.get('discount')) >= 30],
-        key=lambda p: _number(p.get('discount')),
+        [p for p in ranked if _real_discount_ratio(p) > 0],
+        key=_real_discount_ratio,
         reverse=True,
     )
+    newest = sorted(ranked, key=_newest_stamp, reverse=True)
 
     fresh = sorted(
         [p for p in ranked if (_freshness_hours(p) or 9999) <= 72],
@@ -479,7 +493,7 @@ def build_discovery_feed(
     sections: dict[str, Any] = {
         # --- Legacy sections (keys unchanged — existing Flutter HomeFeed parses these) ---
         'heroDeals': _take_from_pools([diverse[:6], diverse, ranked], used, 6),
-        'hotDeals': _take_from_pools([high_discount, diverse, ranked], used, 12),
+        'hotDeals': _take_from_pools([high_discount, newest], used, 12),
         'globalOnline': _take_from_pools([online, diverse, ranked], used, 12),
         'topRated': _take_from_pools([top_rated, diverse, ranked], used, 12),
         'recentlyAdded': _take_from_pools([fresh, diverse, ranked], used, 12),

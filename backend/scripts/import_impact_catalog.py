@@ -480,13 +480,14 @@ def build_impact_product(row: dict[str, Any]) -> tuple[str | None, dict[str, Any
     if discount:
         product["discount"] = discount
 
-    deal, trust, quality, verdict = score_product(product)
+    deal, trust, quality, _verdict = score_product(product)
     product.update(
         {
             "dealScore": deal,
             "trustScore": trust,
             "qualityScore": quality,
-            "verdict": verdict,
+            "verdict": None,
+            "aiVerdict": None,
             "fingerprint": product_fingerprint(product),
         }
     )

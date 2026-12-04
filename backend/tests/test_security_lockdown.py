@@ -368,7 +368,7 @@ def test_product_detail_public_product_keeps_response_shape(monkeypatch):
     assert result['ok'] is True
     assert result['product']['id'] == 'product-1'
     assert result['sections'] == {}
-    assert result['aiVerdict'] == {}
+    assert result['aiVerdict'] is None
     assert result['dealDNA'] == {}
 
 

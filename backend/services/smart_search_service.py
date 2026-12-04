@@ -82,6 +82,7 @@ SYNONYM_GROUPS: dict[str, frozenset[str]] = {
         'muebles', 'cocina', 'kitchen', 'baño', 'bathroom', 'living',
         'sofa', 'mesa', 'table', 'silla', 'chair', 'cama', 'bed', 'lampara',
         'lamp', 'alfombra', 'rug', 'cortinas', 'curtains',
+        'jardin', 'jardineria', 'garden', 'birdhouse', 'casa y jardin',
         # french
         'maison', 'cuisine', 'meuble',
         # arabic
@@ -316,11 +317,15 @@ def compute_match_score(
             matched_tokens += 1
             continue
 
-        # +30 synonym / category intent match
-        if qt in expanded_tokens:
-            item_cat = normalize_query(str(item.get('categoryGroup') or item.get('category') or ''))
-            intent_cat = intent.get('category') or ''
-            if intent_cat and intent_cat in item_cat:
+        # +30 when this query token names a category and the product
+        # actually belongs to it (home/garden for "casa", and so on).
+        intent_cat = str(intent.get('category') or '')
+        intent_terms = SYNONYM_GROUPS.get(intent_cat, frozenset())
+        if intent_cat and (qt == intent_cat or qt in intent_terms):
+            if (
+                _contains_intent_term(item_name_text, intent_cat)
+                or _contains_intent_term(item_text_full, intent_cat)
+            ):
                 score += 30
                 matched_tokens += 1
                 continue
@@ -691,8 +696,8 @@ def rank_search_results(
         1 for candidate in scored_candidates if candidate['intent_authoritative']
     )
 
-    # Second pass: intent wins over public rank/discount when relevant products
-    # exist, while a no-match catalog keeps the original broad fallback order.
+    # Second pass: intent wins over public rank when something actually matches.
+    # Products with no text match are dropped below, instead of returning the catalog.
     scored: list[tuple[float, float, float, float, dict[str, Any]]] = []
     for candidate in scored_candidates:
         intent_adjustment = 0.0
@@ -719,6 +724,10 @@ def rank_search_results(
             candidate['base_rank'],
             item,
         ))
+
+    # A query that matches nothing must not fall back to the whole catalog.
+    if tokens:
+        scored = [row for row in scored if row[2] > 0]
 
     # Intent boost and text match break ties caused by the public 0–100 score cap.
     scored.sort(key=lambda x: x[:4], reverse=True)

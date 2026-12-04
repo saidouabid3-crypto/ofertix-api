@@ -5,8 +5,9 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from core.elite_categories import classify_elite_category, map_to_elite_category
+from core.elite_categories import classify_elite_category
 from core.image_validator import filter_valid_images_sync
+from utils.price_period import price_period_fields
 
 KITCHEN_POSITIVE = {
     'kitchen', 'cookware', 'pan', 'pot', 'knife', 'spoon', 'fork', 'plate', 'cup', 'mug',
@@ -128,7 +129,6 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
         images = images_raw[:3]
 
     category, confidence, reason = classify_elite_category({**item, 'name': name, 'title': full_title})
-    category = map_to_elite_category(category)
 
     price = _number(item.get('newPrice') or item.get('price') or item.get('sale_price'))
     old = _number(item.get('oldPrice') or item.get('old_price') or item.get('original_price'))
@@ -142,7 +142,7 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
     if country == 'global' and not available and not ships:
         available = SUPPORTED_COUNTRIES
 
-    deal, trust, quality, verdict = score_product({
+    deal, trust, quality, _formula_verdict = score_product({
         **item,
         'newPrice': price,
         'oldPrice': old,
@@ -150,6 +150,11 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
         'images': images,
         'category': category,
     })
+    # score_product's label is a formula, not a review or a price-history
+    # verdict. Only an explicitly sourced verdict is sent to the app.
+    verdict_source = _text(item.get('verdictSource')).lower()
+    stored_verdict = _text(item.get('aiVerdict') or item.get('verdict'))
+    real_verdict = stored_verdict if verdict_source in {'human', 'moderator', 'merchant'} else ''
 
     status = _text(item.get('status'), 'active').lower()
     visible = _bool(item.get('visibleToUsers'), True)
@@ -203,7 +208,9 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
         'dealScore': deal,
         'trustScore': trust,
         'qualityScore': quality,
-        'verdict': verdict,
+        'verdict': real_verdict or None,
+        'aiVerdict': real_verdict or None,
+        'aiVerdictLabel': None,
         'priceAccuracy': _text(item.get('priceAccuracy'), 'estimated'),
         'priceSource': _text(item.get('priceSource'), 'feed'),
         'finalPriceInStore': _bool(item.get('finalPriceInStore'), True),
@@ -215,4 +222,5 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
         'fingerprint': _text(item.get('fingerprint')) or product_fingerprint({'store': item.get('store'), 'name': name, 'newPrice': price}),
         'updatedAt': item.get('updatedAt') or datetime.now(timezone.utc).isoformat(),
     })
+    normalized.update(price_period_fields({**item, **normalized}))
     return normalized

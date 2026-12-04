@@ -3,6 +3,7 @@ from typing import Optional
 from uuid import uuid4
 
 from core.firebase import db
+from services.reel_visibility import is_public_feed_reel
 
 
 class SmartReelRepository:
@@ -151,6 +152,8 @@ class SmartReelRepository:
             data = doc.to_dict() or {}
             data['id'] = data.get('id') or doc.id
             data = self._normalize_reel(data)
+            if not is_public_feed_reel(data):
+                continue
             data = self._attach_social_state(data, viewer_id=viewer_id)
             items.append(data)
         items.sort(key=lambda r: (int(r.get('hot_score', 50)), int(r.get('deal_score', 0)), str(r.get('created_at') or '')), reverse=True)

@@ -220,7 +220,7 @@ async def get_product_detail(product_id: str, country: str = "es"):
         "currency": SUPPORTED_MARKETS[market]["currency"],
         "product": item,
         "sections": {},
-        "aiVerdict": {},
+        "aiVerdict": item.get("aiVerdict") or item.get("verdict") or None,
         "dealDNA": {},
     }
 

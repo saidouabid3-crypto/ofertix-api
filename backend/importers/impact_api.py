@@ -27,8 +27,20 @@ from urllib.parse import quote
 import httpx
 
 from core.market_config import SUPPORTED_MARKETS
+from utils.price_period import price_period_fields
 from utils.product_normalizer import clean_int, clean_price, clean_text
 from utils.product_standard import normalize_product
+
+_CURRENCY_CODE = re.compile(r"^[A-Z]{3}$")
+
+
+def resolve_currency(*candidates: Any) -> str:
+    """First real ISO currency code. Never invent EUR."""
+    for raw in candidates:
+        code = clean_text(raw).upper()
+        if _CURRENCY_CODE.fullmatch(code):
+            return code
+    return ""
 
 logger = logging.getLogger("ofertix.impact_api")
 
@@ -591,6 +603,7 @@ def map_impact_item(
     now: str,
     run_id: str,
     feed_updated_at: str = "",
+    catalog_currency: str = "",
 ) -> tuple[str, dict[str, Any]] | None:
     if _out_of_stock(item.get("StockAvailability")):
         return None
@@ -628,7 +641,6 @@ def map_impact_item(
         "newPrice": new_price,
         "oldPrice": old_price,
         "discount": _discount(item, new_price, old_price),
-        "currency": "EUR",
         "store": clean_store_name(clean_text(item.get("CampaignName"))),
         "campaignId": campaign_id,
         "catalogId": clean_text(item.get("CatalogId")) or clean_text(catalog_id),
@@ -679,6 +691,16 @@ def map_impact_item(
         if valid_until:
             draft["promoValidUntil"] = valid_until
 
+    currency = resolve_currency(
+        item.get("CurrencyCode"),
+        item.get("Currency"),
+        catalog_currency,
+    )
+    if currency:
+        draft["currency"] = currency
+        draft["catalogCurrency"] = clean_text(catalog_currency).upper()
+        draft["currencyCode"] = currency
+
     product = _normalize_offline(draft)
     product["images"] = images
     product["image"] = images[0]
@@ -686,7 +708,12 @@ def map_impact_item(
     product["source"] = SOURCE
     product["affiliateNetwork"] = AFFILIATE_NETWORK
     product["priceSource"] = PRICE_SOURCE
-    product["currency"] = "EUR"
+    # normalize_product defaults a missing currency to EUR. Put the partner
+    # code back, or clear it when the catalog did not send one.
+    product["currency"] = currency or None
+    if currency:
+        product["currencyCode"] = currency
+    product.update(price_period_fields(product))
     product["newPrice"] = new_price
     product["oldPrice"] = old_price
     product["rating"] = 0
@@ -897,10 +924,6 @@ class _Writer:
             self.commits += 1
 
 
-def _eur_catalog(catalog: dict[str, Any]) -> bool:
-    return clean_text(catalog.get("Currency")).upper() == "EUR"
-
-
 def _campaign_ships_to_target(market: MarketDecision, target: str) -> bool:
     return market.country_code == target or target in market.ships_to
 
@@ -930,23 +953,24 @@ def choose_catalogs(
     market: MarketDecision,
     settings: ImpactSettings,
 ) -> list[dict[str, Any]]:
-    """EUR catalogs whose service area is the target market.
+    """Catalogs whose service area is the target market.
 
-    REVEL publishes a Spain EUR feed and an Italy EUR feed that share
-    CatalogItemIds. The Italy feed must not be fetched, or its page overwrites
-    the Spain documents. A Spain-only feed also suppresses other-country feeds
-    from the same campaign. An empty ServiceAreas list is kept only when the
-    campaign itself ships to the target country.
+    Currency is not a reason to skip a catalog. A USD catalog is imported
+    with currency USD. REVEL publishes a Spain feed and an Italy feed that
+    share CatalogItemIds. The Italy feed must not be fetched, or its page
+    overwrites the Spain documents. A Spain-only feed also suppresses
+    other-country feeds from the same campaign. An empty ServiceAreas list
+    is kept only when the campaign itself ships to the target country.
     """
     target = settings.target_country
-    eur = [catalog for catalog in catalogs if _eur_catalog(catalog)]
+    eligible = list(catalogs)
     has_target_feed = any(
         (parsed := _service_areas(catalog)) is not None and _areas_are_target_only(parsed, target)
-        for catalog in eur
+        for catalog in eligible
     )
     ships = _campaign_ships_to_target(market, target)
     chosen: list[dict[str, Any]] = []
-    for catalog in eur:
+    for catalog in eligible:
         parsed = _service_areas(catalog)
         if parsed is None:
             if ships:
@@ -992,7 +1016,7 @@ def _apply_governance(product: dict[str, Any], session: Any) -> None:
         "rating": 0,
         "reviewCount": 0,
         "soldCount": 0,
-        "currency": "EUR",
+        "currency": product.get("currency"),
         "source": SOURCE,
         "countryCode": product.get("countryCode"),
         "country": product.get("country"),
@@ -1156,6 +1180,7 @@ def run_impact_import(
                                 now=now,
                                 run_id=run_id,
                                 feed_updated_at=feed_updated,
+                                catalog_currency=clean_text(catalog.get("Currency")),
                             )
                             if mapped is None:
                                 counts["skipped"] += 1

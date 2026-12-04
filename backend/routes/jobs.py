@@ -272,3 +272,28 @@ async def import_impact_catalog(
             ) from exc
 
     return await asyncio.to_thread(_start)
+
+
+@router.post("/recategorize-products")
+async def recategorize_products(
+    x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
+) -> dict:
+    """Rewrite product categories from merchant category fields.
+
+    Requires X-Job-Secret. Updates category fields only. Does not delete
+    documents and does not change visibility.
+    """
+    _verify_secret(x_job_secret)
+    from core.firebase import db
+    from services.catalog_recategorize import apply_recategorize
+
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Firestore is not configured",
+        )
+
+    def _run() -> dict:
+        return apply_recategorize(db.collection("products").stream(), apply=True, batch_factory=db.batch)
+
+    return await asyncio.to_thread(_run)

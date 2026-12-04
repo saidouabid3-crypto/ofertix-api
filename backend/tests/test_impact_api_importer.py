@@ -434,7 +434,94 @@ def test_mapping_uses_catalog_fields_and_ignores_placeholder_ratings():
     assert expired[1]["visibleToUsers"] is False
 
 
-def test_non_eur_catalog_is_skipped_and_spain_filter_uses_market_rules():
+def test_currency_code_wins_and_revel_prices_are_monthly():
+    now = "2026-12-04T00:00:00+00:00"
+    usd_item = _item(
+        21,
+        Name="Pollinator Bundle",
+        CurrentPrice="67.94",
+        OriginalPrice="84.93",
+        Currency="EUR",
+        CurrencyCode="USD",
+        Category="home & garden",
+        SubCategory="bat houses",
+    )
+    mapped = map_impact_item(
+        usd_item,
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+        catalog_currency="EUR",
+    )
+    assert mapped is not None
+    assert mapped[1]["currency"] == "USD"
+    assert mapped[1]["currencyCode"] == "USD"
+    assert mapped[1]["newPrice"] == 67.94
+
+    catalog_only = _item(22, Name="Cedar bat house")
+    catalog_only.pop("Currency", None)
+    from_catalog = map_impact_item(
+        catalog_only,
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+        catalog_currency="USD",
+    )
+    assert from_catalog is not None
+    assert from_catalog[1]["currency"] == "USD"
+
+    missing = _item(23)
+    missing.pop("Currency", None)
+    no_code = map_impact_item(
+        missing,
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+        catalog_currency="",
+    )
+    assert no_code is not None
+    assert not no_code[1].get("currency")
+
+    revel = map_impact_item(
+        _item(24, Name="SEAT IBIZA", CampaignName="REVEL", CurrentPrice="304", OriginalPrice="368"),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+        catalog_currency="EUR",
+    )
+    assert revel is not None
+    assert revel[1]["priceType"] == "monthly"
+    assert revel[1]["pricePeriod"] == "month"
+    assert revel[1]["newPrice"] == 304
+
+    phrase = map_impact_item(
+        _item(25, Name="Plan hogar", Description="Cuota al mes con instalacion"),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    )
+    assert phrase is not None
+    assert phrase[1]["priceType"] == "monthly"
+    assert phrase[1]["pricePeriod"] == "month"
+
+    once = map_impact_item(
+        _item(26, Name="Sony wireless headphones", Description="Over ear headphones"),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    )
+    assert once is not None
+    assert once[1]["priceType"] is None
+    assert once[1]["pricePeriod"] is None
+
+
+def test_usd_catalog_is_imported_with_usd_and_spain_filter_uses_market_rules():
     campaigns = [
         {"CampaignId": "1", "CampaignName": "US Shop", "AdvertiserId": "a1", "ShippingRegions": ["US"], "TrackingLink": "https://track.example/us"},
         {"CampaignId": "2", "CampaignName": "Nike ES", "AdvertiserId": "a2", "ShippingRegions": {"ShippingRegion": "SPAIN"}, "TrackingLink": "https://track.example/es"},
@@ -449,7 +536,7 @@ def test_non_eur_catalog_is_skipped_and_spain_filter_uses_market_rules():
         {"Id": "fr", "CampaignId": "4", "Currency": "EUR", "DateLastUpdated": "2026-12-01T00:00:00Z"},
     ]
     items = {
-        "usd": [_item(1, CampaignId="2", CatalogItemId="USD-1", CatalogId="usd")],
+        "usd": [_item(1, CampaignId="2", CatalogItemId="USD-1", CatalogId="usd", Currency="USD", CurrencyCode="USD")],
         "eur": [_item(2, CampaignId="2", CatalogItemId="ES-1", CatalogId="eur")],
         "eu": [_item(3, CampaignId="3", CampaignName="Zalando EU", CatalogItemId="EU-1", CatalogId="eu", Name="Running shoes")],
         "us": [_item(4, CampaignId="1", CatalogItemId="US-1", CatalogId="us")],
@@ -492,11 +579,13 @@ def test_non_eur_catalog_is_skipped_and_spain_filter_uses_market_rules():
     store = _Store()
     result = _run(api, store)
 
-    assert result["counts"]["imported"] == 2
-    assert result["counts"]["catalogs"] == 2
+    assert result["counts"]["imported"] == 3
+    assert result["counts"]["catalogs"] == 3
     written = _products(store)
-    assert set(written) == {"impact_2_ES-1", "impact_3_EU-1"}
-    assert not any(path.endswith("/Items") and "/usd/" in path for path, _params in api.calls)
+    assert set(written) == {"impact_2_ES-1", "impact_2_USD-1", "impact_3_EU-1"}
+    assert written["impact_2_USD-1"]["currency"] == "USD"
+    assert written["impact_2_ES-1"]["currency"] == "EUR"
+    assert any("/Catalogs/usd/Items" in path for path, _params in api.calls)
     assert not any("/Catalogs/us/" in path for path, _params in api.calls)
 
     spain = written["impact_2_ES-1"]
@@ -832,7 +921,16 @@ def test_spain_service_area_beats_an_italy_feed_with_the_same_item_id():
                     Name="Spain headphones later",
                 ),
             ],
-            "usd-feed": [_item(4, CampaignId=campaign_id, CatalogId="usd-feed", CatalogItemId="USD-1")],
+            "usd-feed": [
+                _item(
+                    4,
+                    CampaignId=campaign_id,
+                    CatalogId="usd-feed",
+                    CatalogItemId="USD-1",
+                    Currency="USD",
+                    CurrencyCode="USD",
+                )
+            ],
         },
     )
     store = _Store()
@@ -840,15 +938,18 @@ def test_spain_service_area_beats_an_italy_feed_with_the_same_item_id():
     products = _products(store)
     doc_id = f"impact_{campaign_id}_{shared_id}"
 
-    assert set(products) == {doc_id}
     assert products[doc_id]["newPrice"] == 19.0
     assert products[doc_id]["catalogId"] == "es-feed"
-    assert result["counts"]["imported"] == 1
-    assert result["counts"]["catalogs"] == 1
+    assert products[doc_id]["currency"] == "EUR"
+    usd = products["impact_900_USD-1"]
+    assert usd["currency"] == "USD"
+    assert usd["newPrice"] == 79.99
+    assert result["counts"]["imported"] == 2
+    assert result["counts"]["catalogs"] == 2
     requested = [path for path, _params in api.calls]
     assert "/Catalogs/es-feed/Items" in requested
     assert "/Catalogs/it-feed/Items" not in requested
-    assert "/Catalogs/usd-feed/Items" not in requested
+    assert "/Catalogs/usd-feed/Items" in requested
 
 
 def test_empty_service_areas_follow_the_campaign():
@@ -869,7 +970,7 @@ def test_empty_service_areas_follow_the_campaign():
             settings,
         )
     ]
-    assert chosen == ["es", "eu", "empty", "blank"]
+    assert chosen == ["es", "usd", "eu", "empty", "blank"]
 
     italy_only = choose_catalogs(
         [

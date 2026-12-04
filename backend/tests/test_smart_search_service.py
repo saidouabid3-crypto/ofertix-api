@@ -413,8 +413,9 @@ class TestRankSearchResults:
             discount=10,
         )
         result = rank_search_results([fashion, shoe], query='zapatillas')
-        assert result['ranked_products'][0]['id'] == 'shoe'
-        assert (
+        ids = [p['id'] for p in result['ranked_products']]
+        assert ids[0] == 'shoe'
+        assert 'fashion' not in ids or (
             result['ranked_products'][0]['smartSearchScore']
             > result['ranked_products'][1]['smartSearchScore']
         )
@@ -438,14 +439,32 @@ class TestRankSearchResults:
         assert result['detectedIntent']['category'] == 'phones'
         assert result['ranked_products'][0]['id'] == 'phone'
 
-    def test_no_relevant_products_keeps_broad_fallback(self):
+    def test_no_relevant_products_returns_empty(self):
         catalog = [
             _product(id='jewelry', name='Gemstone ring', category='Jewelry'),
             _product(id='home', name='Kitchen lamp', category='Home'),
         ]
-        result = rank_search_results(catalog, query='zapatillas', limit=10)
-        assert len(result['ranked_products']) == 2
-        assert {p['id'] for p in result['ranked_products']} == {'jewelry', 'home'}
+        result = rank_search_results(catalog, query='xyzzyqq', limit=10)
+        assert result['ranked_products'] == []
+
+    def test_casa_ranks_home_and_garden_ahead_of_unrelated_items(self):
+        catalog = [
+            _product(id='ring', name='Gold ring', category='Jewelry', public_rank=99, discount=80),
+            _product(id='lamp', name='Lampara de mesa', category='home', public_rank=20, discount=0),
+            _product(
+                id='bat',
+                name='Pollinator Bundle',
+                category='casa y jardín',
+                public_rank=10,
+                discount=0,
+            ),
+        ]
+        catalog[2]['categoryPath'] = 'home & garden > bat houses'
+        result = rank_search_results(catalog, query='casa', limit=10)
+        ids = [p['id'] for p in result['ranked_products']]
+        assert 'ring' not in ids
+        assert ids
+        assert set(ids) <= {'lamp', 'bat'}
 
     def test_response_shape_unchanged_after_intent_ranking(self):
         result = rank_search_results(
@@ -465,15 +484,14 @@ class TestRankSearchResults:
         assert 'priceRange' in result['filters']
 
     def test_quarantined_excluded_from_results(self):
-        catalog = self._make_catalog(5)
-        catalog.append(_product(id='qx', name='phone', trust='quarantined'))
+        catalog = [
+            _product(id='qx', name='phone', trust='quarantined', public_rank=99),
+            _product(id='ok', name='Android phone', trust='trusted', public_rank=40),
+        ]
         result = rank_search_results(catalog, query='phone', limit=20)
-        # quarantined product gets heavily penalized and should score low
-        # it may still appear but with very low score (or could be filtered upstream)
-        # The test ensures it doesn't top the list
         ids = [p['id'] for p in result['ranked_products']]
-        if ids:
-            assert ids[0] != 'qx'  # quarantined must not rank first
+        assert ids
+        assert ids[0] != 'qx'
 
     def test_trusted_product_ranks_above_weak_product_similar_match(self):
         trusted = _product(id='good', name='telefono samsung trusted', trust='trusted', public_rank=80, quality=80)
