@@ -1,0 +1,1443 @@
+"""Import real Impact.com catalog items into the Alvenook Firestore catalog.
+
+Reads the partner account configured by IMPACT_ACCOUNT_SID and IMPACT_AUTH_TOKEN.
+Pages catalogs one response at a time so a 512 MB process never holds the feed.
+Writes nothing unless a caller asks it to. The dry-run command is:
+
+    python -m importers.impact_api --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterable
+from urllib.parse import quote
+
+import httpx
+
+from core.market_config import SUPPORTED_MARKETS
+from utils.product_normalizer import clean_int, clean_price, clean_text
+from utils.product_standard import normalize_product
+
+logger = logging.getLogger("ofertix.impact_api")
+
+API_ROOT = "https://api.impact.com/Mediapartners"
+TIMEOUT_SECONDS = 30.0
+MAX_ATTEMPTS = 4
+SOURCE = "impact_api"
+AFFILIATE_NETWORK = "impact"
+PRICE_SOURCE = "impact_catalog_api"
+COUPON_SOURCE = "impact"
+STATUS_COLLECTION = "jobs_status"
+STATUS_DOC = "impact_import"
+DEFAULT_PAGE_SIZE = 100
+DEFAULT_MAX_ITEMS = 600
+DEFAULT_TARGET_COUNTRY = "es"
+MISS_LIMIT = 2
+HEARTBEAT_STALE_SECONDS = 300
+BATCH_LIMIT = 400
+PRODUCTS = "products"
+COUPONS = "coupons"
+
+_PROCESS_LOCK = threading.Lock()
+
+
+class _SecretRedactor(logging.Filter):
+    """Drop credential text if a log line ever contains it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.secrets: tuple[str, ...] = ()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self.secrets:
+            return True
+        message = record.getMessage()
+        redacted = message
+        for secret in self.secrets:
+            redacted = redacted.replace(secret, "[redacted]")
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+_REDACTOR = _SecretRedactor()
+if not any(isinstance(existing, _SecretRedactor) for existing in logger.filters):
+    logger.addFilter(_REDACTOR)
+
+
+class ImpactConfigError(RuntimeError):
+    def __init__(self, missing: list[str]) -> None:
+        self.missing = list(missing)
+        names = ", ".join(self.missing)
+        super().__init__(f"Impact import is missing required configuration: {names}.")
+
+
+class ImpactImportBusy(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("An Impact import is already running.")
+
+
+class ImpactNotReady(RuntimeError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
+class ImpactApiError(RuntimeError):
+    pass
+
+
+@dataclass
+class ImpactSettings:
+    account_sid: str
+    auth_token: str
+    target_country: str = DEFAULT_TARGET_COUNTRY
+    max_items: int = DEFAULT_MAX_ITEMS
+    page_size: int = DEFAULT_PAGE_SIZE
+    allowlist: set[str] = field(default_factory=set)
+
+    def secrets(self) -> list[str]:
+        return [self.account_sid, self.auth_token]
+
+
+@dataclass
+class MarketDecision:
+    """How a kept campaign is allowed to appear in the catalog."""
+
+    country_code: str
+    ships_to: list[str]
+    available_countries: list[str]
+    explicitly_global: bool
+    allowlisted: bool = False
+
+
+def load_settings() -> ImpactSettings:
+    missing: list[str] = []
+    account_sid = os.getenv("IMPACT_ACCOUNT_SID", "").strip()
+    auth_token = os.getenv("IMPACT_AUTH_TOKEN", "").strip()
+    if not account_sid:
+        missing.append("IMPACT_ACCOUNT_SID")
+    if not auth_token:
+        missing.append("IMPACT_AUTH_TOKEN")
+    if missing:
+        raise ImpactConfigError(missing)
+
+    target = os.getenv("IMPACT_TARGET_COUNTRY", DEFAULT_TARGET_COUNTRY).strip().lower()
+    if target in {"spain", "esp", "españa", "espana"}:
+        target = "es"
+    if target not in SUPPORTED_MARKETS or target == "other":
+        target = DEFAULT_TARGET_COUNTRY
+
+    return ImpactSettings(
+        account_sid=account_sid,
+        auth_token=auth_token,
+        target_country=target,
+        max_items=_positive_int("IMPACT_MAX_ITEMS_PER_RUN", DEFAULT_MAX_ITEMS),
+        page_size=min(200, _positive_int("IMPACT_PAGE_SIZE", DEFAULT_PAGE_SIZE)),
+        allowlist=_allowlist(os.getenv("IMPACT_CAMPAIGN_ALLOWLIST", "")),
+    )
+
+
+def _positive_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _allowlist(raw: str) -> set[str]:
+    return {part.strip() for part in re.split(r"[,;\s]+", raw) if part.strip()}
+
+
+def _iso(moment: datetime | None = None) -> str:
+    return (moment or datetime.now(timezone.utc)).isoformat()
+
+
+def _parse_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        raw = raw + "T00:00:00+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _entities(value: Any) -> list[dict[str, Any]]:
+    """Accept a JSON list, one object, or an XML-style single-key wrapper."""
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, dict):
+        if len(value) == 1:
+            inner = next(iter(value.values()))
+            if isinstance(inner, (list, dict)):
+                return _entities(inner)
+        return [value]
+    return []
+
+
+def _pick(payload: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in payload:
+            return payload[key]
+    folded = {str(key).lower(): item for key, item in payload.items()}
+    for key in keys:
+        if key.lower() in folded:
+            return folded[key.lower()]
+    return None
+
+
+def _page_count(payload: dict[str, Any]) -> int | None:
+    for key in ("@numpages", "numpages", "NumPages"):
+        if key not in payload:
+            continue
+        raw = str(payload.get(key) or "").strip()
+        if not raw:
+            return None
+        try:
+            return int(float(raw))
+        except ValueError:
+            return None
+    return None
+
+
+def _walk_strings(value: Any) -> list[str]:
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, str):
+            text = node.strip()
+            if text:
+                found.append(text)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            for item in node.values():
+                walk(item)
+
+    walk(value)
+    return found
+
+
+def _region_tokens(value: Any) -> list[str]:
+    tokens: list[str] = []
+    for text in _walk_strings(value):
+        for part in re.split(r"[,|;]", text):
+            cleaned = part.strip()
+            if cleaned:
+                tokens.append(cleaned)
+    return tokens
+
+
+def _http_urls(*values: Any) -> list[str]:
+    urls: list[str] = []
+    for value in values:
+        for text in _walk_strings(value):
+            for part in re.split(r"[|\s]+", text):
+                if part.startswith(("http://", "https://")) and part not in urls:
+                    urls.append(part)
+    return urls
+
+
+def impact_doc_id(campaign_id: str, catalog_item_id: str) -> str:
+    def piece(value: str) -> str:
+        return clean_text(value).replace("/", "_")
+
+    return f"impact_{piece(campaign_id)}_{piece(catalog_item_id)}"
+
+
+_STORE_TAIL = re.compile(
+    r"(?i)(?:"
+    r"\s*[(\[{]\s*(?:spain|españa|espana|es|eu|europe)\s*[)\]}]\s*"
+    r"|\s*[-–—|/]\s*(?:spain|españa|espana|es|eu|europe|affiliate(?:\s+program)?|partner(?:\s+program)?)\s*"
+    r"|\s+(?:spain|españa|espana|es|eu|europe|affiliate(?:\s+program)?|partner(?:\s+program)?)\s*"
+    r")$"
+)
+
+
+def clean_store_name(name: str) -> str:
+    cleaned = re.sub(r"\s+", " ", clean_text(name))
+    original = cleaned
+    for _ in range(3):
+        nxt = _STORE_TAIL.sub("", cleaned).strip(" -–—|/")
+        if not nxt or nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned or original
+
+
+_REGION_NAMES = {
+    "es": "es",
+    "esp": "es",
+    "spain": "es",
+    "espana": "es",
+    "españa": "es",
+    "fr": "fr",
+    "france": "fr",
+    "pt": "pt",
+    "portugal": "pt",
+    "it": "it",
+    "italy": "it",
+    "italia": "it",
+    "de": "de",
+    "germany": "de",
+    "deutschland": "de",
+    "uk": "uk",
+    "gb": "uk",
+    "unitedkingdom": "uk",
+    "greatbritain": "uk",
+    "us": "us",
+    "usa": "us",
+    "unitedstates": "us",
+    "ma": "ma",
+    "morocco": "ma",
+    "dz": "dz",
+    "algeria": "dz",
+    "ca": "ca",
+    "canada": "ca",
+    "eg": "eg",
+    "egypt": "eg",
+    "sa": "sa",
+    "saudiarabia": "sa",
+    "ae": "ae",
+    "uae": "ae",
+    "unitedarabemirates": "ae",
+    "mx": "mx",
+    "mexico": "mx",
+    "nl": "nl",
+    "netherlands": "nl",
+    "holland": "nl",
+    "be": "be",
+    "belgium": "be",
+    "at": "at",
+    "austria": "at",
+    "ie": "ie",
+    "ireland": "ie",
+    "pl": "pl",
+    "poland": "pl",
+    "se": "se",
+    "sweden": "se",
+    "dk": "dk",
+    "denmark": "dk",
+    "fi": "fi",
+    "finland": "fi",
+    "gr": "gr",
+    "greece": "gr",
+    "cz": "cz",
+    "czechia": "cz",
+    "czechrepublic": "cz",
+    "hu": "hu",
+    "hungary": "hu",
+    "ro": "ro",
+    "romania": "ro",
+    "bg": "bg",
+    "bulgaria": "bg",
+    "hr": "hr",
+    "croatia": "hr",
+    "sk": "sk",
+    "slovakia": "sk",
+    "si": "si",
+    "slovenia": "si",
+    "lt": "lt",
+    "lithuania": "lt",
+    "lv": "lv",
+    "latvia": "lv",
+    "ee": "ee",
+    "estonia": "ee",
+    "lu": "lu",
+    "luxembourg": "lu",
+    "mt": "mt",
+    "malta": "mt",
+    "cy": "cy",
+    "cyprus": "cy",
+}
+_EU_WIDE = {
+    "eu",
+    "europe",
+    "europeanunion",
+    "eea",
+    "eurozone",
+    "schengen",
+    "europeaneconomicarea",
+}
+_WORLDWIDE = {"worldwide", "world", "global", "international", "all", "any"}
+_EU_SHIP = ("es", "fr", "pt", "it", "de")
+
+
+def _token_key(token: str) -> str:
+    return re.sub(r"[^a-z0-9ñ]+", "", token.lower())
+
+
+@dataclass(frozen=True)
+class _RegionParse:
+    codes: list[str]
+    eu_wide: bool = False
+    worldwide: bool = False
+    unknown: bool = False
+
+
+def _parse_region_value(value: Any) -> _RegionParse | None:
+    """Turn ShippingRegions or ServiceAreas into country codes. None when empty."""
+    tokens = _region_tokens(value)
+    if not tokens:
+        return None
+    codes: list[str] = []
+    unknown = False
+    eu_wide = False
+    worldwide = False
+    for token in tokens:
+        key = _token_key(token)
+        if not key:
+            continue
+        if key in _EU_WIDE:
+            eu_wide = True
+            continue
+        if key in _WORLDWIDE:
+            worldwide = True
+            continue
+        code = _REGION_NAMES.get(key)
+        if code is None:
+            unknown = True
+            continue
+        if code not in codes:
+            codes.append(code)
+    if not codes and not eu_wide and not worldwide and not unknown:
+        return None
+    return _RegionParse(codes=codes, eu_wide=eu_wide, worldwide=worldwide, unknown=unknown)
+
+
+def _supported(codes: Iterable[str]) -> list[str]:
+    kept: list[str] = []
+    for code in codes:
+        if code in SUPPORTED_MARKETS and code != "other" and code not in kept:
+            kept.append(code)
+    return kept
+
+
+def contract_is_active(campaign: dict[str, Any]) -> bool:
+    """InsertionOrderStatus=Active still returns suspended contracts.
+
+    When ContractStatus is present, it has to be Active. A missing or blank
+    field stays eligible so older payloads are not dropped.
+    """
+    if "ContractStatus" not in campaign:
+        return True
+    status = clean_text(campaign.get("ContractStatus"))
+    if not status:
+        return True
+    return status.lower() == "active"
+
+
+def classify_campaign(campaign: dict[str, Any], settings: ImpactSettings) -> MarketDecision | None:
+    """Keep Spain, EU-wide shipping that includes Spain, or an explicit allowlist id."""
+    campaign_id = clean_text(campaign.get("CampaignId"))
+    allowlisted = campaign_id in settings.allowlist
+    target = settings.target_country
+    parsed = _parse_region_value(campaign.get("ShippingRegions"))
+    codes = list(parsed.codes) if parsed else []
+    unknown = bool(parsed and parsed.unknown)
+    eu_wide = bool(parsed and parsed.eu_wide)
+    worldwide = bool(parsed and parsed.worldwide)
+
+    if worldwide:
+        ships = _supported(SUPPORTED_MARKETS.keys())
+        return _decision("global", ships, explicitly_global=True, allowlisted=allowlisted)
+    if eu_wide:
+        ships = _supported([*_EU_SHIP, *codes])
+        if target not in ships and not allowlisted:
+            return None
+        if target not in ships and allowlisted:
+            ships = _supported([target, *ships])
+        return _decision("global", ships, explicitly_global=True, allowlisted=allowlisted)
+    if target in codes and (unknown or len(codes) > 1):
+        ships = _supported(codes)
+        if target not in ships:
+            return None
+        return _decision("global", ships, explicitly_global=True, allowlisted=allowlisted)
+    if codes == [target]:
+        return _decision(target, [target], explicitly_global=False, allowlisted=allowlisted)
+    if not allowlisted:
+        return None
+    if codes:
+        country = codes[0] if len(codes) == 1 else "global"
+        ships = _supported(codes)
+        return _decision(
+            country,
+            ships,
+            explicitly_global=country == "global" and bool(ships),
+            allowlisted=True,
+        )
+    return _decision(target, [target], explicitly_global=False, allowlisted=True)
+
+
+def _decision(
+    country: str,
+    ships: list[str],
+    *,
+    explicitly_global: bool,
+    allowlisted: bool,
+) -> MarketDecision:
+    return MarketDecision(
+        country_code=country,
+        ships_to=list(ships),
+        available_countries=list(ships) or ([country] if country != "global" else []),
+        explicitly_global=explicitly_global,
+        allowlisted=allowlisted,
+    )
+
+
+def _out_of_stock(value: Any) -> bool:
+    raw = re.sub(r"[^a-z]", "", str(value or "").lower())
+    return raw in {"outofstock", "oos", "unavailable", "soldout"}
+
+
+def _description(item: dict[str, Any], title: str) -> str:
+    text = clean_text(item.get("Description"))
+    if text:
+        return text
+    bullets = [clean_text(part) for part in _walk_strings(item.get("Bullets"))]
+    bullets = [part for part in bullets if part]
+    return " ".join(bullets) or title
+
+
+def _category_path(category: str, subcategory: str) -> str:
+    if category and subcategory and subcategory.lower() != category.lower():
+        return f"{category} > {subcategory}"
+    return category or subcategory
+
+
+def _discount(item: dict[str, Any], new_price: float, old_price: float) -> int:
+    raw = item.get("DiscountPercentage")
+    if str(raw or "").strip() not in {"", "0", "0.0", "0.00"}:
+        parsed = clean_int(raw)
+        if parsed > 0:
+            return parsed
+    if old_price > new_price > 0:
+        return int(round(((old_price - new_price) / old_price) * 100))
+    return 0
+
+
+def _first_promotion(item: dict[str, Any]) -> dict[str, Any] | None:
+    promos = _entities(item.get("Promotions"))
+    return promos[0] if promos else None
+
+
+def _promotion_end(value: Any) -> str:
+    text = clean_text(value)
+    if not text:
+        return ""
+    if "/" in text and "T" not in text.split("/")[0]:
+        end = text.split("/")[-1].strip()
+        return end
+    parsed = _parse_time(text)
+    return parsed.date().isoformat() if parsed else ""
+
+
+def _redemption_code(record: dict[str, Any]) -> str:
+    """Code only when the partner published one.
+
+    Promotions use GenericRedemptionCode. Deals publish DefaultPromoCode and
+    do not have GenericRedemptionCode. An empty value stays off the document.
+    """
+    code = clean_text(record.get("GenericRedemptionCode"))
+    if code:
+        return code
+    return clean_text(record.get("DefaultPromoCode"))
+
+
+def _normalize_offline(draft: dict[str, Any]) -> dict[str, Any]:
+    """Run normalize_product while an event loop exists.
+
+    The image helper then keeps real http(s) URLs and does not HEAD them.
+    A HEAD against every catalog image would blow the request budget on the
+    512 MB instance, and a failed HEAD is not a reason to invent a picture.
+    """
+
+    async def _run() -> dict[str, Any]:
+        return normalize_product(draft)
+
+    return asyncio.run(_run())
+
+
+def map_impact_item(
+    item: dict[str, Any],
+    *,
+    market: MarketDecision,
+    catalog_id: str,
+    now: str,
+    run_id: str,
+    feed_updated_at: str = "",
+) -> tuple[str, dict[str, Any]] | None:
+    if _out_of_stock(item.get("StockAvailability")):
+        return None
+
+    campaign_id = clean_text(item.get("CampaignId"))
+    catalog_item_id = clean_text(item.get("CatalogItemId"))
+    if not campaign_id or not catalog_item_id:
+        return None
+
+    title = clean_text(item.get("Name"))
+    affiliate_url = clean_text(item.get("Url"))
+    images = _http_urls(item.get("ImageUrl"), item.get("AdditionalImageUrls"))
+    new_price = clean_price(item.get("CurrentPrice"))
+    if not title or not affiliate_url.startswith(("http://", "https://")) or not images or new_price <= 0:
+        return None
+
+    original = clean_price(item.get("OriginalPrice"))
+    old_price = original if original > new_price else 0.0
+    category = clean_text(item.get("Category"))
+    subcategory = clean_text(item.get("SubCategory"))
+    mobile = clean_text(item.get("MobileUrl"))
+    expired = False
+    expiration = _parse_time(item.get("ExpirationDate"))
+    if expiration is not None and expiration < datetime.now(timezone.utc):
+        expired = True
+
+    draft: dict[str, Any] = {
+        "id": impact_doc_id(campaign_id, catalog_item_id),
+        "name": title,
+        "fullTitle": title,
+        "description": _description(item, title),
+        "image": images[0],
+        "mainImage": images[0],
+        "images": images,
+        "newPrice": new_price,
+        "oldPrice": old_price,
+        "discount": _discount(item, new_price, old_price),
+        "currency": "EUR",
+        "store": clean_store_name(clean_text(item.get("CampaignName"))),
+        "campaignId": campaign_id,
+        "catalogId": clean_text(item.get("CatalogId")) or clean_text(catalog_id),
+        "catalogItemId": catalog_item_id,
+        "brand": clean_text(item.get("Manufacturer")),
+        "affiliateUrl": affiliate_url,
+        "mobileAffiliateUrl": mobile if mobile.startswith(("http://", "https://")) else "",
+        "gtin": clean_text(item.get("Gtin")),
+        "mpn": clean_text(item.get("Mpn")),
+        "asin": clean_text(item.get("Asin")),
+        "categoryName": category,
+        "categoryPath": _category_path(category, subcategory),
+        "category": category,
+        "source": SOURCE,
+        "affiliateNetwork": AFFILIATE_NETWORK,
+        "priceSource": PRICE_SOURCE,
+        "priceAccuracy": "catalog",
+        "status": "expired" if expired else "active",
+        "visibleToUsers": not expired,
+        "isExpired": expired,
+        "lastSeenAt": now,
+        "updatedAt": now,
+        "feedUpdatedAt": feed_updated_at or now,
+        "impactRunId": run_id,
+        "impactMissStreak": 0,
+        "countryCode": market.country_code,
+        "country": market.country_code,
+        "availableCountries": list(market.available_countries),
+        "shipsTo": list(market.ships_to),
+        "isExplicitlyGlobal": market.explicitly_global,
+        "pickupOnly": False,
+        "rating": 0,
+        "reviewCount": 0,
+        "soldCount": 0,
+    }
+    if clean_text(item.get("StockAvailability")):
+        draft["stockAvailability"] = clean_text(item.get("StockAvailability"))
+
+    promo = _first_promotion(item)
+    if promo:
+        code = _redemption_code(promo)
+        promo_title = clean_text(promo.get("PromotionTitle"))
+        valid_until = _promotion_end(promo.get("PromotionEffectiveDates") or promo.get("EndDate"))
+        if code:
+            draft["promoCode"] = code
+        if promo_title:
+            draft["promoTitle"] = promo_title
+        if valid_until:
+            draft["promoValidUntil"] = valid_until
+
+    product = _normalize_offline(draft)
+    product["images"] = images
+    product["image"] = images[0]
+    product["mainImage"] = images[0]
+    product["source"] = SOURCE
+    product["affiliateNetwork"] = AFFILIATE_NETWORK
+    product["priceSource"] = PRICE_SOURCE
+    product["currency"] = "EUR"
+    product["newPrice"] = new_price
+    product["oldPrice"] = old_price
+    product["rating"] = 0
+    product["reviewCount"] = 0
+    product["soldCount"] = 0
+    product["countryCode"] = market.country_code
+    product["country"] = market.country_code
+    product["availableCountries"] = list(market.available_countries)
+    product["shipsTo"] = list(market.ships_to)
+    product["isExplicitlyGlobal"] = market.explicitly_global
+    product["isExpired"] = expired
+    product["status"] = "expired" if expired else "active"
+    product["visibleToUsers"] = not expired
+    product["publicVisible"] = not expired
+    product["affiliateUrl"] = affiliate_url
+    return product["id"], product
+
+
+def map_coupon(
+    record: dict[str, Any],
+    *,
+    campaign: dict[str, Any],
+    kind: str,
+    now: str,
+) -> tuple[str, dict[str, Any]] | None:
+    if kind == "deal":
+        title = clean_text(record.get("Name") or record.get("PromotionTitle"))
+        identity = clean_text(record.get("Id"))
+        campaign_id = clean_text(record.get("CampaignId") or campaign.get("CampaignId"))
+        doc_id = f"impact_deal_{campaign_id}_{identity}".replace("/", "_")
+        expires = _promotion_end(record.get("EndDate"))
+        description = clean_text(record.get("Description"))
+    else:
+        title = clean_text(record.get("PromotionTitle"))
+        identity = clean_text(record.get("PromotionIds") or record.get("Id"))
+        doc_id = f"impact_promo_{identity}".replace("/", "_")
+        expires = _promotion_end(record.get("PromotionEffectiveDates") or record.get("EndDate"))
+        description = title
+    if not title or not identity or doc_id in {"impact_deal__", "impact_promo_"}:
+        return None
+
+    store = clean_store_name(
+        clean_text(campaign.get("CampaignName") or record.get("AdvertiserName") or "Impact")
+    )
+    tracking = clean_text(campaign.get("TrackingLink"))
+    coupon: dict[str, Any] = {
+        "id": doc_id,
+        "title": title,
+        "store": store or "Impact",
+        "description": description,
+        "country": "ES",
+        "currency": "EUR",
+        "status": "active",
+        "source": COUPON_SOURCE,
+        "discount_label": clean_text(record.get("DiscountPercent")),
+        "expires_at": expires or None,
+        "source_url": tracking or None,
+        "updated_at": now,
+        "campaignId": clean_text(campaign.get("CampaignId")),
+    }
+    code = _redemption_code(record)
+    if code:
+        coupon["code"] = code
+    return doc_id, coupon
+
+
+def _sample(doc_id: str, product: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": doc_id,
+        "name": product.get("name"),
+        "fullTitle": product.get("fullTitle"),
+        "newPrice": product.get("newPrice"),
+        "oldPrice": product.get("oldPrice"),
+        "currency": product.get("currency"),
+        "store": product.get("store"),
+        "countryCode": product.get("countryCode"),
+        "shipsTo": product.get("shipsTo"),
+    }
+
+
+class ImpactClient:
+    def __init__(
+        self,
+        settings: ImpactSettings,
+        transport: httpx.BaseTransport | None = None,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.settings = settings
+        self._sleep = sleeper
+        _REDACTOR.secrets = tuple(secret for secret in settings.secrets() if len(secret) >= 6)
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        self._client = httpx.Client(
+            base_url=f"{API_ROOT}/{quote(settings.account_sid, safe='')}",
+            auth=httpx.BasicAuth(settings.account_sid, settings.auth_token),
+            headers={"Accept": "application/json"},
+            timeout=httpx.Timeout(TIMEOUT_SECONDS),
+            transport=transport,
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> "ImpactClient":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        delay = 1.0
+        last_status = 0
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                response = self._client.get(path, params=params)
+            except httpx.HTTPError:
+                if attempt == MAX_ATTEMPTS:
+                    raise ImpactApiError(f"Impact request failed for {path}") from None
+                logger.warning("Impact API retry transport attempt=%s path=%s", attempt, path)
+                self._sleep(delay)
+                delay = min(delay * 2, 8)
+                continue
+            if response.status_code == 429 or response.status_code >= 500:
+                last_status = response.status_code
+                logger.warning(
+                    "Impact API retry status=%s attempt=%s path=%s",
+                    response.status_code,
+                    attempt,
+                    path,
+                )
+                if attempt == MAX_ATTEMPTS:
+                    break
+                wait = delay
+                retry_after = response.headers.get("Retry-After", "")
+                if retry_after.isdigit():
+                    wait = min(float(retry_after), 30.0)
+                self._sleep(wait)
+                delay = min(delay * 2, 8)
+                continue
+            if response.status_code >= 400:
+                raise ImpactApiError(f"Impact API status {response.status_code} for {path}")
+            try:
+                payload = response.json()
+            except ValueError:
+                raise ImpactApiError(f"Impact API returned non-JSON for {path}") from None
+            if not isinstance(payload, dict):
+                raise ImpactApiError(f"Impact API returned an unexpected payload for {path}")
+            return payload
+        raise ImpactApiError(f"Impact API status {last_status} for {path}")
+
+    def iter_pages(
+        self,
+        path: str,
+        list_key: str,
+        params: dict[str, Any] | None = None,
+    ):
+        page = 1
+        while True:
+            query = dict(params or {})
+            query["Page"] = page
+            query["PageSize"] = self.settings.page_size
+            payload = self.get_json(path, query)
+            rows = _entities(_pick(payload, list_key))
+            yield page, payload, rows
+            total_pages = _page_count(payload)
+            if total_pages is not None and page >= total_pages:
+                return
+            if not rows:
+                return
+            if total_pages is None and len(rows) < self.settings.page_size:
+                return
+            page += 1
+
+
+def _empty_counts() -> dict[str, int]:
+    return {
+        "campaigns": 0,
+        "catalogs": 0,
+        "itemsSeen": 0,
+        "imported": 0,
+        "skipped": 0,
+        "expired": 0,
+        "coupons": 0,
+        "pages": 0,
+    }
+
+
+class _Writer:
+    def __init__(self, client: Any, collection: str) -> None:
+        self.client = client
+        self.collection = collection
+        self.batch = client.batch()
+        self.pending = 0
+        self.commits = 0
+
+    def set(self, doc_id: str, data: dict[str, Any]) -> None:
+        ref = self.client.collection(self.collection).document(doc_id)
+        self.batch.set(ref, data, merge=True)
+        self.pending += 1
+        if self.pending >= BATCH_LIMIT:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.pending:
+            self.batch.commit()
+            self.batch = self.client.batch()
+            self.pending = 0
+            self.commits += 1
+
+
+def _eur_catalog(catalog: dict[str, Any]) -> bool:
+    return clean_text(catalog.get("Currency")).upper() == "EUR"
+
+
+def _campaign_ships_to_target(market: MarketDecision, target: str) -> bool:
+    return market.country_code == target or target in market.ships_to
+
+
+def _service_areas(catalog: dict[str, Any]) -> _RegionParse | None:
+    """None when ServiceAreas is missing, blank, or an empty list."""
+    if "ServiceAreas" not in catalog:
+        return None
+    return _parse_region_value(catalog.get("ServiceAreas"))
+
+
+def _areas_include_target(parsed: _RegionParse, target: str) -> bool:
+    return target in parsed.codes or parsed.eu_wide or parsed.worldwide
+
+
+def _areas_are_target_only(parsed: _RegionParse, target: str) -> bool:
+    return (
+        parsed.codes == [target]
+        and not parsed.eu_wide
+        and not parsed.worldwide
+        and not parsed.unknown
+    )
+
+
+def choose_catalogs(
+    catalogs: list[dict[str, Any]],
+    market: MarketDecision,
+    settings: ImpactSettings,
+) -> list[dict[str, Any]]:
+    """EUR catalogs whose service area is the target market.
+
+    REVEL publishes a Spain EUR feed and an Italy EUR feed that share
+    CatalogItemIds. The Italy feed must not be fetched, or its page overwrites
+    the Spain documents. A Spain-only feed also suppresses other-country feeds
+    from the same campaign. An empty ServiceAreas list is kept only when the
+    campaign itself ships to the target country.
+    """
+    target = settings.target_country
+    eur = [catalog for catalog in catalogs if _eur_catalog(catalog)]
+    has_target_feed = any(
+        (parsed := _service_areas(catalog)) is not None and _areas_are_target_only(parsed, target)
+        for catalog in eur
+    )
+    ships = _campaign_ships_to_target(market, target)
+    chosen: list[dict[str, Any]] = []
+    for catalog in eur:
+        parsed = _service_areas(catalog)
+        if parsed is None:
+            if ships:
+                chosen.append(catalog)
+            continue
+        if has_target_feed and not _areas_include_target(parsed, target):
+            continue
+        if _areas_include_target(parsed, target):
+            chosen.append(catalog)
+    chosen.sort(key=lambda catalog: _catalog_rank(catalog, target))
+    return chosen
+
+
+def _catalog_rank(catalog: dict[str, Any], target: str) -> int:
+    """Write the target-country feed before a broader one so the first doc wins."""
+    parsed = _service_areas(catalog)
+    if parsed is None:
+        return 2
+    if _areas_are_target_only(parsed, target):
+        return 0
+    if _areas_include_target(parsed, target):
+        return 1
+    return 3
+
+
+def _campaign_by_advertiser(campaigns: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    for campaign in campaigns:
+        advertiser_id = clean_text(campaign.get("AdvertiserId"))
+        if advertiser_id and advertiser_id not in found:
+            found[advertiser_id] = campaign
+    return found
+
+
+def _apply_governance(product: dict[str, Any], session: Any) -> None:
+    if session is None:
+        return
+    preserved = {
+        "status": product.get("status"),
+        "visibleToUsers": product.get("visibleToUsers"),
+        "isExpired": product.get("isExpired"),
+        "publicVisible": product.get("publicVisible"),
+        "rating": 0,
+        "reviewCount": 0,
+        "soldCount": 0,
+        "currency": "EUR",
+        "source": SOURCE,
+        "countryCode": product.get("countryCode"),
+        "country": product.get("country"),
+        "shipsTo": list(product.get("shipsTo") or []),
+        "availableCountries": list(product.get("availableCountries") or []),
+        "isExplicitlyGlobal": product.get("isExplicitlyGlobal"),
+        "images": list(product.get("images") or []),
+        "image": product.get("image"),
+        "mainImage": product.get("mainImage"),
+        "affiliateUrl": product.get("affiliateUrl"),
+    }
+    try:
+        product.update(session.process_product(product))
+    except Exception:
+        logger.warning("Impact governance skipped one item")
+    product.update(preserved)
+
+
+def _each_product_page(client: Any, page_size: int):
+    collection = client.collection(PRODUCTS)
+    cursor = None
+    while True:
+        query = collection.order_by("__name__").limit(page_size)
+        if cursor is not None:
+            query = query.start_after(cursor)
+        docs = list(query.stream())
+        if not docs:
+            break
+        yield docs
+        cursor = docs[-1]
+        if len(docs) < page_size:
+            break
+
+
+def expire_missing(client: Any, *, run_id: str, now: str, page_size: int) -> int:
+    """Mark impact_api rows missed twice as expired. Never delete them."""
+    expired = 0
+    for docs in _each_product_page(client, page_size):
+        writer = _Writer(client, PRODUCTS)
+        for doc in docs:
+            data = doc.to_dict() or {}
+            if data.get("source") != SOURCE:
+                continue
+            if data.get("impactRunId") == run_id:
+                continue
+            try:
+                streak = int(data.get("impactMissStreak") or 0) + 1
+            except (TypeError, ValueError):
+                streak = 1
+            update: dict[str, Any] = {
+                "impactMissStreak": streak,
+                "updatedAt": now,
+            }
+            if streak >= MISS_LIMIT:
+                update["status"] = "expired"
+                update["visibleToUsers"] = False
+                update["isExpired"] = True
+                update["publicVisible"] = False
+                expired += 1
+            writer.set(str(doc.id), update)
+        writer.flush()
+    return expired
+
+
+def run_impact_import(
+    *,
+    db: Any | None = None,
+    settings: ImpactSettings | None = None,
+    transport: httpx.BaseTransport | None = None,
+    dry_run: bool = False,
+    governed: bool = True,
+    sleeper: Callable[[float], None] = time.sleep,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    settings = settings or load_settings()
+    if not dry_run and db is None:
+        raise ImpactNotReady("Firestore is not configured for Impact import.")
+
+    counts = _empty_counts()
+    sample: dict[str, Any] | None = None
+    capped = False
+    catalog_errors = 0
+    imported_ids: set[str] = set()
+    now = _iso()
+    run_id = f"impact_api_{uuid.uuid4().hex}"
+    session = None
+    if governed:
+        from services.catalog_governance_service import GovernedImportSession
+
+        session = GovernedImportSession(
+            source=SOURCE,
+            store="Impact",
+            source_type="impact_catalog_api",
+            dry_run=dry_run or db is None,
+        )
+        session.start()
+
+    def progress() -> None:
+        if on_progress is None:
+            return
+        on_progress({"counts": dict(counts), "capped": capped, "runId": run_id})
+
+    with ImpactClient(settings, transport=transport, sleeper=sleeper) as client:
+        kept: list[tuple[dict[str, Any], MarketDecision]] = []
+        for _page, _payload, campaigns in client.iter_pages(
+            "/Campaigns",
+            "Campaigns",
+            {"InsertionOrderStatus": "Active"},
+        ):
+            for campaign in campaigns:
+                if not contract_is_active(campaign):
+                    continue
+                market = classify_campaign(campaign, settings)
+                if market is not None and clean_text(campaign.get("CampaignId")):
+                    kept.append((campaign, market))
+        counts["campaigns"] = len(kept)
+        progress()
+
+        seen = 0
+        for campaign, market in kept:
+            if capped:
+                break
+            campaign_id = clean_text(campaign.get("CampaignId"))
+            try:
+                catalog_pages = client.iter_pages(
+                    "/Catalogs",
+                    "Catalogs",
+                    {"CampaignId": campaign_id},
+                )
+                catalogs = []
+                for _page, _payload, rows in catalog_pages:
+                    catalogs.extend(rows)
+            except ImpactApiError:
+                catalog_errors += 1
+                logger.warning("Impact catalogs failed for one campaign")
+                continue
+
+            for catalog in choose_catalogs(catalogs, market, settings):
+                if capped:
+                    break
+                counts["catalogs"] += 1
+                catalog_id = clean_text(catalog.get("Id"))
+                feed_updated = clean_text(catalog.get("DateLastUpdated")) or now
+                try:
+                    item_pages = client.iter_pages(f"/Catalogs/{quote(catalog_id, safe='')}/Items", "Items")
+                    for _page, _payload, items in item_pages:
+                        if seen >= settings.max_items:
+                            capped = True
+                            break
+                        room = settings.max_items - seen
+                        chunk = items[:room]
+                        seen += len(chunk)
+                        counts["itemsSeen"] = seen
+                        counts["pages"] += 1
+                        writer = _Writer(db, PRODUCTS) if (db is not None and not dry_run) else None
+                        for item in chunk:
+                            mapped = map_impact_item(
+                                item,
+                                market=market,
+                                catalog_id=catalog_id,
+                                now=now,
+                                run_id=run_id,
+                                feed_updated_at=feed_updated,
+                            )
+                            if mapped is None:
+                                counts["skipped"] += 1
+                                if session is not None:
+                                    session.skipped += 1
+                                continue
+                            doc_id, product = mapped
+                            if doc_id in imported_ids:
+                                counts["skipped"] += 1
+                                if session is not None:
+                                    session.skipped += 1
+                                continue
+                            imported_ids.add(doc_id)
+                            _apply_governance(product, session)
+                            if sample is None:
+                                sample = _sample(doc_id, product)
+                            if writer is not None:
+                                writer.set(doc_id, product)
+                            counts["imported"] += 1
+                        if writer is not None:
+                            writer.flush()
+                        progress()
+                        if seen >= settings.max_items:
+                            capped = True
+                            break
+                except ImpactApiError:
+                    catalog_errors += 1
+                    logger.warning("Impact items failed for one catalog")
+
+        counts["coupons"] = _import_coupons(
+            client,
+            campaigns=[campaign for campaign, _market in kept],
+            db=db,
+            dry_run=dry_run,
+            now=now,
+        )
+
+    if (
+        not dry_run
+        and db is not None
+        and not capped
+        and catalog_errors == 0
+    ):
+        counts["expired"] = expire_missing(db, run_id=run_id, now=now, page_size=settings.page_size)
+
+    governance: dict[str, Any] = {}
+    if session is not None:
+        try:
+            governance = session.finalize()
+        except Exception:
+            logger.warning("Impact governance finalize failed")
+
+    return {
+        "dryRun": dry_run,
+        "runId": run_id,
+        "capped": capped,
+        "catalogErrors": catalog_errors,
+        "counts": counts,
+        "sample": sample,
+        "governance": governance,
+    }
+
+
+def _import_coupons(
+    client: ImpactClient,
+    *,
+    campaigns: list[dict[str, Any]],
+    db: Any | None,
+    dry_run: bool,
+    now: str,
+) -> int:
+    if not campaigns:
+        return 0
+    by_advertiser = _campaign_by_advertiser(campaigns)
+    by_id = {clean_text(campaign.get("CampaignId")): campaign for campaign in campaigns}
+    written = 0
+    writer = _Writer(db, COUPONS) if (db is not None and not dry_run) else None
+
+    try:
+        promo_pages = client.iter_pages("/Promotions", "Promotions")
+        for _page, _payload, promos in promo_pages:
+            for promo in promos:
+                campaign = by_advertiser.get(clean_text(promo.get("AdvertiserId")))
+                if campaign is None:
+                    continue
+                mapped = map_coupon(promo, campaign=campaign, kind="promo", now=now)
+                if mapped is None:
+                    continue
+                doc_id, coupon = mapped
+                if writer is not None:
+                    writer.set(doc_id, coupon)
+                written += 1
+    except ImpactApiError:
+        logger.warning("Impact promotions failed")
+
+    for campaign_id, campaign in by_id.items():
+        if not campaign_id:
+            continue
+        try:
+            deal_pages = client.iter_pages(
+                f"/Campaigns/{quote(campaign_id, safe='')}/Deals",
+                "Deals",
+                {"State": "ACTIVE"},
+            )
+            for _page, _payload, deals in deal_pages:
+                for deal in deals:
+                    mapped = map_coupon(deal, campaign=campaign, kind="deal", now=now)
+                    if mapped is None:
+                        continue
+                    doc_id, coupon = mapped
+                    if writer is not None:
+                        writer.set(doc_id, coupon)
+                    written += 1
+        except ImpactApiError:
+            logger.warning("Impact deals failed for one campaign")
+
+    if writer is not None:
+        writer.flush()
+    return written
+
+
+def _status_ref(client: Any) -> Any:
+    return client.collection(STATUS_COLLECTION).document(STATUS_DOC)
+
+
+def read_impact_status(client: Any) -> dict[str, Any]:
+    snap = _status_ref(client).get()
+    if not getattr(snap, "exists", False):
+        return {
+            "state": "idle",
+            "counts": _empty_counts(),
+            "heartbeatAt": None,
+            "error": None,
+        }
+    data = dict(snap.to_dict() or {})
+    data.setdefault("state", "idle")
+    data.setdefault("counts", _empty_counts())
+    data.setdefault("heartbeatAt", data.get("updatedAt"))
+    data.setdefault("error", None)
+    return data
+
+
+def _write_status(client: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    body = dict(payload)
+    body["updatedAt"] = _iso()
+    _status_ref(client).set(body)
+    return body
+
+
+def _heartbeat_fresh(payload: dict[str, Any]) -> bool:
+    seen = _parse_time(payload.get("heartbeatAt") or payload.get("updatedAt"))
+    if seen is None:
+        return False
+    return (datetime.now(timezone.utc) - seen).total_seconds() <= HEARTBEAT_STALE_SECONDS
+
+
+def claim_import(client: Any) -> dict[str, Any]:
+    with _PROCESS_LOCK:
+        current = read_impact_status(client)
+        if current.get("state") == "running" and _heartbeat_fresh(current):
+            raise ImpactImportBusy()
+        now = _iso()
+        payload = {
+            "state": "running",
+            "startedAt": now,
+            "updatedAt": now,
+            "heartbeatAt": now,
+            "finishedAt": None,
+            "error": None,
+            "capped": False,
+            "runId": None,
+            "counts": _empty_counts(),
+        }
+        return _write_status(client, payload)
+
+
+def _touch_status(client: Any, snapshot: dict[str, Any]) -> None:
+    current = read_impact_status(client)
+    current["state"] = "running"
+    current["error"] = None
+    current["heartbeatAt"] = _iso()
+    current["counts"] = snapshot.get("counts") or current.get("counts") or _empty_counts()
+    current["capped"] = bool(snapshot.get("capped"))
+    if snapshot.get("runId"):
+        current["runId"] = snapshot["runId"]
+    _write_status(client, current)
+
+
+def _public_error(exc: Exception, settings: ImpactSettings | None) -> str:
+    text = f"{type(exc).__name__}: {exc}"[:500]
+    if settings is not None:
+        for secret in settings.secrets():
+            if secret:
+                text = text.replace(secret, "[redacted]")
+    return text
+
+
+def _mark_finished(client: Any, result: dict[str, Any], error: str | None) -> dict[str, Any]:
+    current = read_impact_status(client)
+    if result.get("counts"):
+        current["counts"] = result["counts"]
+    current["capped"] = bool(result.get("capped"))
+    if result.get("runId"):
+        current["runId"] = result["runId"]
+    current["state"] = "error" if error else "done"
+    current["error"] = error
+    current["finishedAt"] = _iso()
+    current["heartbeatAt"] = current["finishedAt"]
+    return _write_status(client, current)
+
+
+def _background_run(client: Any, settings: ImpactSettings) -> None:
+    try:
+        result = run_impact_import(
+            db=client,
+            settings=settings,
+            on_progress=lambda snapshot: _touch_status(client, snapshot),
+        )
+        _mark_finished(client, result, error=None)
+        logger.info(
+            "Impact import finished imported=%s skipped=%s",
+            result["counts"].get("imported"),
+            result["counts"].get("skipped"),
+        )
+    except Exception as exc:
+        logger.warning("Impact import failed: %s", type(exc).__name__)
+        try:
+            _mark_finished(client, {}, error=_public_error(exc, settings))
+        except Exception:
+            logger.warning("Impact import could not record its error")
+
+
+def begin_impact_import(client: Any | None = None) -> dict[str, Any]:
+    """Claim jobs_status/impact_import and return. The fetch continues in a thread."""
+    settings = load_settings()
+    if client is None:
+        from core.firebase import db as client  # type: ignore[assignment]
+    if client is None:
+        raise ImpactNotReady("Firestore is not configured for Impact import.")
+    status = claim_import(client)
+    thread = threading.Thread(
+        target=_background_run,
+        args=(client, settings),
+        name="impact-import",
+        daemon=True,
+    )
+    thread.start()
+    return status
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Preview the Impact.com catalog import. Writes nothing."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print counts and one sample. Do not write to Firestore.",
+    )
+    args = parser.parse_args(argv)
+    if not args.dry_run:
+        print(
+            "Use --dry-run to preview. Catalog writes run from POST /api/jobs/import-impact.",
+            file=sys.stderr,
+        )
+        return 2
+
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    try:
+        result = run_impact_import(dry_run=True, governed=False)
+    except ImpactConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (ImpactApiError, ImpactNotReady) as exc:
+        print(type(exc).__name__, file=sys.stderr)
+        return 1
+
+    print(json.dumps({"dryRun": True, "counts": result["counts"], "sample": result["sample"]}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
