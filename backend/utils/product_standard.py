@@ -7,6 +7,7 @@ from typing import Any
 
 from core.elite_categories import classify_elite_category, map_to_elite_category
 from core.image_validator import filter_valid_images_sync
+from utils.price_period import price_period_fields
 
 KITCHEN_POSITIVE = {
     'kitchen', 'cookware', 'pan', 'pot', 'knife', 'spoon', 'fork', 'plate', 'cup', 'mug',
@@ -215,4 +216,5 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
         'fingerprint': _text(item.get('fingerprint')) or product_fingerprint({'store': item.get('store'), 'name': name, 'newPrice': price}),
         'updatedAt': item.get('updatedAt') or datetime.now(timezone.utc).isoformat(),
     })
+    normalized.update(price_period_fields({**item, **normalized}))
     return normalized
