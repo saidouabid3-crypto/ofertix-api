@@ -142,7 +142,7 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
     if country == 'global' and not available and not ships:
         available = SUPPORTED_COUNTRIES
 
-    deal, trust, quality, verdict = score_product({
+    deal, trust, quality, _formula_verdict = score_product({
         **item,
         'newPrice': price,
         'oldPrice': old,
@@ -150,6 +150,11 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
         'images': images,
         'category': category,
     })
+    # score_product's label is a formula, not a review or a price-history
+    # verdict. Only an explicitly sourced verdict is sent to the app.
+    verdict_source = _text(item.get('verdictSource')).lower()
+    stored_verdict = _text(item.get('aiVerdict') or item.get('verdict'))
+    real_verdict = stored_verdict if verdict_source in {'human', 'moderator', 'merchant'} else ''
 
     status = _text(item.get('status'), 'active').lower()
     visible = _bool(item.get('visibleToUsers'), True)
@@ -203,7 +208,9 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
         'dealScore': deal,
         'trustScore': trust,
         'qualityScore': quality,
-        'verdict': verdict,
+        'verdict': real_verdict or None,
+        'aiVerdict': real_verdict or None,
+        'aiVerdictLabel': None,
         'priceAccuracy': _text(item.get('priceAccuracy'), 'estimated'),
         'priceSource': _text(item.get('priceSource'), 'feed'),
         'finalPriceInStore': _bool(item.get('finalPriceInStore'), True),

@@ -82,6 +82,24 @@ def test_public_normalization_keeps_the_garden_label():
     assert product["category"] == CATEGORY_CASA
     assert product["categoryGroup"] == CATEGORY_CASA
     assert product["currency"] == "USD"
+    assert product["verdict"] is None
+    assert product["aiVerdict"] is None
+
+    reviewed = normalize_product(
+        {
+            "name": "Reviewed lamp",
+            "newPrice": 20,
+            "currency": "EUR",
+            "image": "https://cdn.example/lamp.jpg",
+            "images": ["https://cdn.example/lamp.jpg"],
+            "store": "Shop",
+            "affiliateUrl": "https://example.com/lamp",
+            "verdict": "buy_now",
+            "verdictSource": "merchant",
+        }
+    )
+    assert reviewed["verdict"] == "buy_now"
+    assert reviewed["aiVerdict"] == "buy_now"
 
 
 class _Doc:
