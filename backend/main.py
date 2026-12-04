@@ -249,6 +249,7 @@ ROUTER_MODULES: tuple[str, ...] = (
     "routes.cashback",
     "routes.review",
     "routes.blocks",
+    "routes.legal",
 )
 
 
