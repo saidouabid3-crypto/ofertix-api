@@ -73,10 +73,9 @@ class SmartReelService:
             'deal_score': deal_score,
             'ai_verdict': DealScoreService.ai_verdict(deal_score),
             'fake_discount_risk': fake_risk,
-            # Uploads remain auto-approved until Batch 10 adds the moderation UI.
-            # Feed code already filters for approved reels; pending/rejected are
-            # reserved for the next moderation pass.
-            'status': 'approved',
+            # New uploads stay off the public feed until a moderator approves them.
+            'status': 'pending',
+            'visibleToUsers': False,
             'provider': 'cloudinary',
         }
         return smart_reel_repository.create(data)
