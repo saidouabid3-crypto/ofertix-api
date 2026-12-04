@@ -5,7 +5,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from core.elite_categories import classify_elite_category, map_to_elite_category
+from core.elite_categories import classify_elite_category
 from core.image_validator import filter_valid_images_sync
 from utils.price_period import price_period_fields
 
@@ -129,7 +129,6 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
         images = images_raw[:3]
 
     category, confidence, reason = classify_elite_category({**item, 'name': name, 'title': full_title})
-    category = map_to_elite_category(category)
 
     price = _number(item.get('newPrice') or item.get('price') or item.get('sale_price'))
     old = _number(item.get('oldPrice') or item.get('old_price') or item.get('original_price'))
