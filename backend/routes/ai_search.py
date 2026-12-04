@@ -18,7 +18,54 @@ logger = logging.getLogger("ofertix.routes.ai_search")
 router = APIRouter(prefix="/api/ai", tags=["AI"])
 
 
+import os
+import time
+
+from services.ai_verdict_policy import apply_policy, product_cache_key
+
+_AI_CACHE: dict[str, tuple[float, dict]] = {}
+_AI_CACHE_MAX = 2000
+
+
+def _ai_cache_ttl() -> int:
+    try:
+        return max(60, int(os.getenv("AI_VERDICT_CACHE_SECONDS", "21600") or 21600))
+    except ValueError:
+        return 21600
+
+
+def _language_hint(payload: dict) -> str:
+    from core.locale_context import get_locale
+
+    explicit = payload.get("lang") or payload.get("language") or payload.get("locale")
+    if explicit and str(explicit).lower() != "auto":
+        return str(explicit)
+    try:
+        locale = get_locale()
+        return str(getattr(locale, "language", "") or getattr(locale, "effective_language", "") or "es")
+    except Exception:  # noqa: BLE001
+        return "es"
+
+
 async def _run_pro_max(payload: dict, mode: str, role: str):
+    """Per-product cache for card/product verdicts (saves AI tokens)."""
+    key = None
+    if mode in {"card_verdict", "product_analysis"}:
+        key = product_cache_key(mode, payload, _language_hint(payload))
+        hit = _AI_CACHE.get(key) if key else None
+        if hit and time.monotonic() - hit[0] < _ai_cache_ttl():
+            return dict(hit[1], cached=True)
+    result = await _run_pro_max_uncached(payload, mode, role)
+    if isinstance(result, dict):
+        result = apply_policy(result, payload, mode)
+        if key and result.get("success") is not False:
+            if len(_AI_CACHE) >= _AI_CACHE_MAX:
+                _AI_CACHE.pop(next(iter(_AI_CACHE)), None)
+            _AI_CACHE[key] = (time.monotonic(), dict(result))
+    return result
+
+
+async def _run_pro_max_uncached(payload: dict, mode: str, role: str):
     try:
         if mode == "chat":
             return await ai_deal_brain_pro_service.chat(payload)

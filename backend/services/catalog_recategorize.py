@@ -79,3 +79,34 @@ def apply_recategorize(
     if apply and batch is not None and pending:
         batch.commit()
     return report
+
+
+def paged_product_docs(client: Any, *, limit: int, start_after: str | None = None, page_size: int = 200):
+    """Yield at most `limit` product docs, ordered by id, in bounded pages.
+
+    The caller gets `state["last_id"]` to resume from on the next call, so a
+    run never reads the whole collection at once.
+    """
+    state: dict[str, Any] = {"last_id": None, "exhausted": False, "read": 0}
+
+    def _gen():
+        cursor_id = start_after
+        while state["read"] < limit:
+            size = min(page_size, limit - state["read"])
+            query = client.collection("products").order_by("__name__")
+            if cursor_id:
+                query = query.start_after(client.collection("products").document(cursor_id))
+            docs = list(query.limit(size).stream())
+            if not docs:
+                state["exhausted"] = True
+                return
+            for doc in docs:
+                state["read"] += 1
+                state["last_id"] = doc.id
+                yield doc
+            cursor_id = docs[-1].id
+            if len(docs) < size:
+                state["exhausted"] = True
+                return
+
+    return _gen(), state

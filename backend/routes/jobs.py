@@ -6,7 +6,7 @@ import logging
 import os
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import Query, APIRouter, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
 from services.price_alert_checker_service import price_alert_checker_service
@@ -277,15 +277,19 @@ async def import_impact_catalog(
 @router.post("/recategorize-products")
 async def recategorize_products(
     x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
+    limit: int = Query(500, ge=1, le=2000),
+    start_after: str | None = Query(None, alias="startAfter", max_length=300),
 ) -> dict:
     """Rewrite product categories from merchant category fields.
 
-    Requires X-Job-Secret. Updates category fields only. Does not delete
-    documents and does not change visibility.
+    Requires X-Job-Secret. Updates category fields only, and only on docs
+    whose category actually changes. Reads at most `limit` docs per call;
+    pass the returned `nextCursor` as `startAfter` to continue. Does not
+    delete documents and does not change visibility.
     """
     _verify_secret(x_job_secret)
     from core.firebase import db
-    from services.catalog_recategorize import apply_recategorize
+    from services.catalog_recategorize import apply_recategorize, paged_product_docs
 
     if db is None:
         raise HTTPException(
@@ -294,6 +298,14 @@ async def recategorize_products(
         )
 
     def _run() -> dict:
-        return apply_recategorize(db.collection("products").stream(), apply=True, batch_factory=db.batch)
+        docs, state = paged_product_docs(db, limit=limit, start_after=start_after)
+        report = apply_recategorize(docs, apply=True, batch_factory=db.batch)
+        report["nextCursor"] = None if state["exhausted"] else state["last_id"]
+        report["done"] = bool(state["exhausted"])
+        if report.get("updated"):
+            from services.catalog_snapshot import invalidate
+
+            invalidate()
+        return report
 
     return await asyncio.to_thread(_run)

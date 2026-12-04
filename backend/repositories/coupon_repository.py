@@ -48,8 +48,10 @@ class CouponRepository:
 
     def list(self, country: Optional[str] = None, store: Optional[str] = None, limit: int = 50) -> list[dict]:
         limit = max(1, min(limit, 100))
+        from services.ttl_cache import cached, owner_id
+
         query = self.collection.where('status', '==', 'active').limit(200)
-        docs = list(query.stream())
+        docs = cached(f'coupons_active:{owner_id(self.collection)}', lambda: list(query.stream()))
         items = []
         for doc in docs:
             data = doc.to_dict() or {}
@@ -89,7 +91,9 @@ class CouponRepository:
         # A deal with only a tracking link is still a deal. Do not invent a code.
         data['code'] = code
         data['description'] = str(data.get('description') or '')
-        data['discount_label'] = str(data.get('discount_label') or '')
+        from services.coupon_labels import normalize_discount_label
+
+        data['discount_label'] = normalize_discount_label(data.get('discount_label'), data.get('source'))
         data['source_url'] = _as_text(data.get('source_url'))
         data['expires_at'] = _as_text(data.get('expires_at'))
         data['created_at'] = _as_text(data.get('created_at')) or _as_text(data.get('updated_at'))

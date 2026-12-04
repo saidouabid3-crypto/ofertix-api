@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import importlib
 import importlib.util
 import logging
@@ -187,15 +189,27 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 @app.get("/health")
 async def health() -> dict[str, object]:
+    from services.firestore_health import firestore_status
+
+    firestore = await asyncio.to_thread(firestore_status, firestore_db)
+    if firestore.get("ok"):
+        overall = "ok"
+    elif firestore.get("status") in {"quota_exceeded", "not_configured"}:
+        overall = "degraded"
+    else:
+        overall = "error"
+    # Always HTTP 200 so Render does not restart a healthy process while the
+    # Firestore quota is out; clients and monitors read `status`/`degraded`.
     return success_payload(
         {
-            "status": "ok",
+            "status": overall,
             "service": "ofertix-api",
             "version": os.getenv("API_VERSION", "7.2.0-elite"),
             "redis": "memory" if redis_client.is_memory_fallback else "connected",
             "firebase": "configured" if firestore_db is not None else "not_configured",
+            "firestore": firestore,
             "sentry": "enabled" if os.getenv("SENTRY_DSN", "").strip() else "disabled",
-            "degraded": not bool(os.getenv("REDIS_URL", "").strip()),
+            "degraded": overall != "ok",
         }
     )
 

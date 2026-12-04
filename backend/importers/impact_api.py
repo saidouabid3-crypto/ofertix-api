@@ -54,7 +54,10 @@ COUPON_SOURCE = "impact"
 STATUS_COLLECTION = "jobs_status"
 STATUS_DOC = "impact_import"
 DEFAULT_PAGE_SIZE = 100
-DEFAULT_MAX_ITEMS = 600
+DEFAULT_MAX_ITEMS = 2000  # global ceiling per run
+DEFAULT_MAX_ITEMS_PER_CATALOG = 200
+INDEX_COLLECTION = "import_state"
+GET_ALL_CHUNK = 100
 DEFAULT_TARGET_COUNTRY = "es"
 MISS_LIMIT = 2
 HEARTBEAT_STALE_SECONDS = 300
@@ -117,6 +120,7 @@ class ImpactSettings:
     auth_token: str
     target_country: str = DEFAULT_TARGET_COUNTRY
     max_items: int = DEFAULT_MAX_ITEMS
+    max_items_per_catalog: int = DEFAULT_MAX_ITEMS_PER_CATALOG
     page_size: int = DEFAULT_PAGE_SIZE
     allowlist: set[str] = field(default_factory=set)
 
@@ -157,6 +161,7 @@ def load_settings() -> ImpactSettings:
         auth_token=auth_token,
         target_country=target,
         max_items=_positive_int("IMPACT_MAX_ITEMS_PER_RUN", DEFAULT_MAX_ITEMS),
+        max_items_per_catalog=_positive_int("IMPACT_MAX_ITEMS_PER_CATALOG", DEFAULT_MAX_ITEMS_PER_CATALOG),
         page_size=min(200, _positive_int("IMPACT_PAGE_SIZE", DEFAULT_PAGE_SIZE)),
         allowlist=_allowlist(os.getenv("IMPACT_CAMPAIGN_ALLOWLIST", "")),
     )
@@ -273,6 +278,17 @@ def _http_urls(*values: Any) -> list[str]:
                 if part.startswith(("http://", "https://")) and part not in urls:
                     urls.append(part)
     return urls
+
+
+from services.coupon_labels import impact_discount_label  # noqa: E402
+
+
+def https_url(url: str) -> str:
+    """Android blocks cleartext http images; store https instead."""
+    text = str(url or "").strip()
+    if text.lower().startswith("http://"):
+        return "https://" + text[7:]
+    return text
 
 
 def impact_doc_id(campaign_id: str, catalog_item_id: str) -> str:
@@ -615,7 +631,7 @@ def map_impact_item(
 
     title = clean_text(item.get("Name"))
     affiliate_url = clean_text(item.get("Url"))
-    images = _http_urls(item.get("ImageUrl"), item.get("AdditionalImageUrls"))
+    images = [https_url(url) for url in _http_urls(item.get("ImageUrl"), item.get("AdditionalImageUrls"))]
     new_price = clean_price(item.get("CurrentPrice"))
     if not title or not affiliate_url.startswith(("http://", "https://")) or not images or new_price <= 0:
         return None
@@ -768,7 +784,7 @@ def map_coupon(
         "currency": "EUR",
         "status": "active",
         "source": COUPON_SOURCE,
-        "discount_label": clean_text(record.get("DiscountPercent")),
+        "discount_label": impact_discount_label(record),
         "expires_at": expires or None,
         "source_url": tracking or None,
         "updated_at": now,
@@ -1051,33 +1067,77 @@ def _each_product_page(client: Any, page_size: int):
             break
 
 
-def expire_missing(client: Any, *, run_id: str, now: str, page_size: int) -> int:
-    """Mark impact_api rows missed twice as expired. Never delete them."""
+def _index_ref(client: Any, campaign_id: str) -> Any:
+    return client.collection(INDEX_COLLECTION).document(f"impact_campaign_{campaign_id}")
+
+
+def _get_many(client: Any, doc_ids: list[str]) -> list[Any]:
+    """Batched get-by-id (no collection scans)."""
+    refs = [client.collection(PRODUCTS).document(doc_id) for doc_id in doc_ids]
+    snaps: list[Any] = []
+    get_all = getattr(client, "get_all", None)
+    for start in range(0, len(refs), GET_ALL_CHUNK):
+        chunk = refs[start : start + GET_ALL_CHUNK]
+        if callable(get_all):
+            snaps.extend(get_all(chunk))
+        else:
+            snaps.extend(ref.get() for ref in chunk)
+    return snaps
+
+
+def expire_missing(
+    client: Any,
+    *,
+    run_id: str,
+    now: str,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    seen_by_campaign: dict[str, set[str]] | None = None,
+    complete_campaigns: set[str] | None = None,
+) -> int:
+    """Mark impact_api rows missed twice as expired. Never delete them.
+
+    Only campaigns whose catalogs were read to the end this run (no cap, no
+    error) are checked, so a capped run never hides items it did not reach.
+    Missing ids come from a small per-campaign index doc and are read by id.
+    """
+    seen_by_campaign = seen_by_campaign or {}
+    complete = complete_campaigns or set()
     expired = 0
-    for docs in _each_product_page(client, page_size):
-        writer = _Writer(client, PRODUCTS)
-        for doc in docs:
-            data = doc.to_dict() or {}
-            if data.get("source") != SOURCE:
-                continue
-            if data.get("impactRunId") == run_id:
-                continue
-            try:
-                streak = int(data.get("impactMissStreak") or 0) + 1
-            except (TypeError, ValueError):
-                streak = 1
-            update: dict[str, Any] = {
-                "impactMissStreak": streak,
-                "updatedAt": now,
-            }
-            if streak >= MISS_LIMIT:
-                update["status"] = "expired"
-                update["visibleToUsers"] = False
-                update["isExpired"] = True
-                update["publicVisible"] = False
-                expired += 1
-            writer.set(str(doc.id), update)
-        writer.flush()
+    for campaign_id, seen_ids in seen_by_campaign.items():
+        ref = _index_ref(client, campaign_id)
+        snap = ref.get()
+        previous = set((snap.to_dict() or {}).get("ids") or []) if getattr(snap, "exists", False) else set()
+        still_tracked = set(seen_ids)
+        if campaign_id in complete:
+            missing = sorted(previous - set(seen_ids))
+            writer = _Writer(client, PRODUCTS)
+            for doc in _get_many(client, missing):
+                if not getattr(doc, "exists", True):
+                    continue
+                data = doc.to_dict() or {}
+                if data.get("source") != SOURCE or data.get("impactRunId") == run_id:
+                    continue
+                if data.get("isExpired") is True:
+                    continue
+                try:
+                    streak = int(data.get("impactMissStreak") or 0) + 1
+                except (TypeError, ValueError):
+                    streak = 1
+                update: dict[str, Any] = {"impactMissStreak": streak, "updatedAt": now}
+                if streak >= MISS_LIMIT:
+                    update["status"] = "expired"
+                    update["visibleToUsers"] = False
+                    update["isExpired"] = True
+                    update["publicVisible"] = False
+                    expired += 1
+                else:
+                    still_tracked.add(str(doc.id))
+                writer.set(str(doc.id), update)
+            writer.flush()
+        else:
+            # Capped or failed: keep tracking everything we knew about.
+            still_tracked |= previous
+        ref.set({"ids": sorted(still_tracked), "updatedAt": now, "runId": run_id}, merge=False)
     return expired
 
 
@@ -1136,10 +1196,15 @@ def run_impact_import(
         progress()
 
         seen = 0
+        seen_by_campaign: dict[str, set[str]] = {}
+        complete_campaigns: set[str] = set()
+        catalogs_capped = 0
         for campaign, market in kept:
             if capped:
                 break
             campaign_id = clean_text(campaign.get("CampaignId"))
+            campaign_seen = seen_by_campaign.setdefault(campaign_id, set())
+            campaign_complete = True
             try:
                 catalog_pages = client.iter_pages(
                     "/Catalogs",
@@ -1152,6 +1217,7 @@ def run_impact_import(
             except ImpactApiError:
                 catalog_errors += 1
                 logger.warning("Impact catalogs failed for one campaign")
+                seen_by_campaign.pop(campaign_id, None)
                 continue
 
             for catalog in choose_catalogs(catalogs, market, settings):
@@ -1160,14 +1226,25 @@ def run_impact_import(
                 counts["catalogs"] += 1
                 catalog_id = clean_text(catalog.get("Id"))
                 feed_updated = clean_text(catalog.get("DateLastUpdated")) or now
+                catalog_seen = 0
+                per_catalog = max(1, settings.max_items_per_catalog)
                 try:
                     item_pages = client.iter_pages(f"/Catalogs/{quote(catalog_id, safe='')}/Items", "Items")
                     for _page, _payload, items in item_pages:
                         if seen >= settings.max_items:
                             capped = True
+                            campaign_complete = False
                             break
-                        room = settings.max_items - seen
+                        if catalog_seen >= per_catalog:
+                            catalogs_capped += 1
+                            campaign_complete = False
+                            break
+                        room = min(settings.max_items - seen, per_catalog - catalog_seen)
                         chunk = items[:room]
+                        catalog_seen += len(chunk)
+                        if len(chunk) < len(items):
+                            catalogs_capped += 1
+                            campaign_complete = False
                         seen += len(chunk)
                         counts["itemsSeen"] = seen
                         counts["pages"] += 1
@@ -1194,6 +1271,7 @@ def run_impact_import(
                                     session.skipped += 1
                                 continue
                             imported_ids.add(doc_id)
+                            campaign_seen.add(doc_id)
                             _apply_governance(product, session)
                             if sample is None:
                                 sample = _sample(doc_id, product)
@@ -1205,10 +1283,16 @@ def run_impact_import(
                         progress()
                         if seen >= settings.max_items:
                             capped = True
+                            campaign_complete = False
+                            break
+                        if len(chunk) < len(items):
                             break
                 except ImpactApiError:
                     catalog_errors += 1
+                    campaign_complete = False
                     logger.warning("Impact items failed for one catalog")
+            if campaign_complete and not capped:
+                complete_campaigns.add(campaign_id)
 
         counts["coupons"] = _import_coupons(
             client,
@@ -1218,13 +1302,16 @@ def run_impact_import(
             now=now,
         )
 
-    if (
-        not dry_run
-        and db is not None
-        and not capped
-        and catalog_errors == 0
-    ):
-        counts["expired"] = expire_missing(db, run_id=run_id, now=now, page_size=settings.page_size)
+    if not dry_run and db is not None:
+        counts["expired"] = expire_missing(
+            db,
+            run_id=run_id,
+            now=now,
+            page_size=settings.page_size,
+            seen_by_campaign=seen_by_campaign,
+            complete_campaigns=complete_campaigns,
+        )
+    counts["catalogsCapped"] = catalogs_capped
 
     governance: dict[str, Any] = {}
     if session is not None:
@@ -1389,6 +1476,14 @@ def _mark_finished(client: Any, result: dict[str, Any], error: str | None) -> di
     current["error"] = error
     current["finishedAt"] = _iso()
     current["heartbeatAt"] = current["finishedAt"]
+    try:  # new products should show up without waiting for the cache TTL
+        from services.catalog_snapshot import invalidate
+        from services.ttl_cache import public_cache
+
+        invalidate()
+        public_cache.invalidate("coupons_active:")
+    except Exception:
+        logger.warning("Could not clear the catalog cache after import")
     return _write_status(client, current)
 
 

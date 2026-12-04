@@ -96,7 +96,9 @@ def test_health_reports_runtime_dependencies(client):
     assert response.status_code == 200
     body = response.json()
     assert body["success"] is True
-    assert body["data"]["status"] == "ok"
+    # Tests run without Firestore, so health is honest about it.
+    assert body["data"]["status"] == "degraded"
+    assert body["data"]["firestore"]["status"] == "not_configured"
     assert body["data"]["service"] == "ofertix-api"
     assert body["data"]["firebase"] == "not_configured"
     assert body["data"]["redis"] in {"memory", "connected"}
