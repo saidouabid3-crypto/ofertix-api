@@ -392,24 +392,24 @@ def _token_key(token: str) -> str:
     return re.sub(r"[^a-z0-9ñ]+", "", token.lower())
 
 
-def _supported(codes: Iterable[str]) -> list[str]:
-    kept: list[str] = []
-    for code in codes:
-        if code in SUPPORTED_MARKETS and code != "other" and code not in kept:
-            kept.append(code)
-    return kept
+@dataclass(frozen=True)
+class _RegionParse:
+    codes: list[str]
+    eu_wide: bool = False
+    worldwide: bool = False
+    unknown: bool = False
 
 
-def classify_campaign(campaign: dict[str, Any], settings: ImpactSettings) -> MarketDecision | None:
-    """Keep Spain, EU-wide shipping that includes Spain, or an explicit allowlist id."""
-    campaign_id = clean_text(campaign.get("CampaignId"))
-    allowlisted = campaign_id in settings.allowlist
-    target = settings.target_country
+def _parse_region_value(value: Any) -> _RegionParse | None:
+    """Turn ShippingRegions or ServiceAreas into country codes. None when empty."""
+    tokens = _region_tokens(value)
+    if not tokens:
+        return None
     codes: list[str] = []
     unknown = False
     eu_wide = False
     worldwide = False
-    for token in _region_tokens(campaign.get("ShippingRegions")):
+    for token in tokens:
         key = _token_key(token)
         if not key:
             continue
@@ -425,6 +425,43 @@ def classify_campaign(campaign: dict[str, Any], settings: ImpactSettings) -> Mar
             continue
         if code not in codes:
             codes.append(code)
+    if not codes and not eu_wide and not worldwide and not unknown:
+        return None
+    return _RegionParse(codes=codes, eu_wide=eu_wide, worldwide=worldwide, unknown=unknown)
+
+
+def _supported(codes: Iterable[str]) -> list[str]:
+    kept: list[str] = []
+    for code in codes:
+        if code in SUPPORTED_MARKETS and code != "other" and code not in kept:
+            kept.append(code)
+    return kept
+
+
+def contract_is_active(campaign: dict[str, Any]) -> bool:
+    """InsertionOrderStatus=Active still returns suspended contracts.
+
+    When ContractStatus is present, it has to be Active. A missing or blank
+    field stays eligible so older payloads are not dropped.
+    """
+    if "ContractStatus" not in campaign:
+        return True
+    status = clean_text(campaign.get("ContractStatus"))
+    if not status:
+        return True
+    return status.lower() == "active"
+
+
+def classify_campaign(campaign: dict[str, Any], settings: ImpactSettings) -> MarketDecision | None:
+    """Keep Spain, EU-wide shipping that includes Spain, or an explicit allowlist id."""
+    campaign_id = clean_text(campaign.get("CampaignId"))
+    allowlisted = campaign_id in settings.allowlist
+    target = settings.target_country
+    parsed = _parse_region_value(campaign.get("ShippingRegions"))
+    codes = list(parsed.codes) if parsed else []
+    unknown = bool(parsed and parsed.unknown)
+    eu_wide = bool(parsed and parsed.eu_wide)
+    worldwide = bool(parsed and parsed.worldwide)
 
     if worldwide:
         ships = _supported(SUPPORTED_MARKETS.keys())
@@ -864,6 +901,77 @@ def _eur_catalog(catalog: dict[str, Any]) -> bool:
     return clean_text(catalog.get("Currency")).upper() == "EUR"
 
 
+def _campaign_ships_to_target(market: MarketDecision, target: str) -> bool:
+    return market.country_code == target or target in market.ships_to
+
+
+def _service_areas(catalog: dict[str, Any]) -> _RegionParse | None:
+    """None when ServiceAreas is missing, blank, or an empty list."""
+    if "ServiceAreas" not in catalog:
+        return None
+    return _parse_region_value(catalog.get("ServiceAreas"))
+
+
+def _areas_include_target(parsed: _RegionParse, target: str) -> bool:
+    return target in parsed.codes or parsed.eu_wide or parsed.worldwide
+
+
+def _areas_are_target_only(parsed: _RegionParse, target: str) -> bool:
+    return (
+        parsed.codes == [target]
+        and not parsed.eu_wide
+        and not parsed.worldwide
+        and not parsed.unknown
+    )
+
+
+def choose_catalogs(
+    catalogs: list[dict[str, Any]],
+    market: MarketDecision,
+    settings: ImpactSettings,
+) -> list[dict[str, Any]]:
+    """EUR catalogs whose service area is the target market.
+
+    REVEL publishes a Spain EUR feed and an Italy EUR feed that share
+    CatalogItemIds. The Italy feed must not be fetched, or its page overwrites
+    the Spain documents. A Spain-only feed also suppresses other-country feeds
+    from the same campaign. An empty ServiceAreas list is kept only when the
+    campaign itself ships to the target country.
+    """
+    target = settings.target_country
+    eur = [catalog for catalog in catalogs if _eur_catalog(catalog)]
+    has_target_feed = any(
+        (parsed := _service_areas(catalog)) is not None and _areas_are_target_only(parsed, target)
+        for catalog in eur
+    )
+    ships = _campaign_ships_to_target(market, target)
+    chosen: list[dict[str, Any]] = []
+    for catalog in eur:
+        parsed = _service_areas(catalog)
+        if parsed is None:
+            if ships:
+                chosen.append(catalog)
+            continue
+        if has_target_feed and not _areas_include_target(parsed, target):
+            continue
+        if _areas_include_target(parsed, target):
+            chosen.append(catalog)
+    chosen.sort(key=lambda catalog: _catalog_rank(catalog, target))
+    return chosen
+
+
+def _catalog_rank(catalog: dict[str, Any], target: str) -> int:
+    """Write the target-country feed before a broader one so the first doc wins."""
+    parsed = _service_areas(catalog)
+    if parsed is None:
+        return 2
+    if _areas_are_target_only(parsed, target):
+        return 0
+    if _areas_include_target(parsed, target):
+        return 1
+    return 3
+
+
 def _campaign_by_advertiser(campaigns: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     for campaign in campaigns:
@@ -967,6 +1075,7 @@ def run_impact_import(
     sample: dict[str, Any] | None = None
     capped = False
     catalog_errors = 0
+    imported_ids: set[str] = set()
     now = _iso()
     run_id = f"impact_api_{uuid.uuid4().hex}"
     session = None
@@ -994,6 +1103,8 @@ def run_impact_import(
             {"InsertionOrderStatus": "Active"},
         ):
             for campaign in campaigns:
+                if not contract_is_active(campaign):
+                    continue
                 market = classify_campaign(campaign, settings)
                 if market is not None and clean_text(campaign.get("CampaignId")):
                     kept.append((campaign, market))
@@ -1013,13 +1124,13 @@ def run_impact_import(
                 )
                 catalogs = []
                 for _page, _payload, rows in catalog_pages:
-                    catalogs.extend(row for row in rows if _eur_catalog(row))
+                    catalogs.extend(rows)
             except ImpactApiError:
                 catalog_errors += 1
                 logger.warning("Impact catalogs failed for one campaign")
                 continue
 
-            for catalog in catalogs:
+            for catalog in choose_catalogs(catalogs, market, settings):
                 if capped:
                     break
                 counts["catalogs"] += 1
@@ -1052,6 +1163,12 @@ def run_impact_import(
                                     session.skipped += 1
                                 continue
                             doc_id, product = mapped
+                            if doc_id in imported_ids:
+                                counts["skipped"] += 1
+                                if session is not None:
+                                    session.skipped += 1
+                                continue
+                            imported_ids.add(doc_id)
                             _apply_governance(product, session)
                             if sample is None:
                                 sample = _sample(doc_id, product)

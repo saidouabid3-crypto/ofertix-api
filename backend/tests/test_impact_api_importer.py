@@ -14,7 +14,9 @@ from fastapi.testclient import TestClient
 from importers.impact_api import (
     ImpactSettings,
     MarketDecision,
+    choose_catalogs,
     classify_campaign,
+    contract_is_active,
     impact_doc_id,
     main,
     map_coupon,
@@ -780,6 +782,192 @@ def test_schedule_and_blueprint_name_the_impact_settings_without_secrets():
         assert f"{key}=" in example
     assert "IMPACT_ACCOUNT_SID=\n" in example
     assert "IMPACT_AUTH_TOKEN=\n" in example
+
+
+def test_spain_service_area_beats_an_italy_feed_with_the_same_item_id():
+    campaign_id = "900"
+    shared_id = "REV-1"
+    api = _Api(
+        campaigns=[
+            {
+                "CampaignId": campaign_id,
+                "CampaignName": "REVEL ES",
+                "AdvertiserId": "revel",
+                "ShippingRegions": ["SPAIN"],
+                "TrackingLink": "https://track.example/revel",
+                "ContractStatus": "Active",
+            }
+        ],
+        catalogs=[
+            {"Id": "it-feed", "CampaignId": campaign_id, "Currency": "EUR", "ServiceAreas": "ITALY"},
+            {"Id": "es-feed", "CampaignId": campaign_id, "Currency": "EUR", "ServiceAreas": ["SPAIN"]},
+            {"Id": "usd-feed", "CampaignId": campaign_id, "Currency": "USD", "ServiceAreas": "SPAIN"},
+        ],
+        items={
+            "it-feed": [
+                _item(
+                    1,
+                    CampaignId=campaign_id,
+                    CatalogId="it-feed",
+                    CatalogItemId=shared_id,
+                    CurrentPrice="99.00",
+                    Name="Italy headphones",
+                )
+            ],
+            "es-feed": [
+                _item(
+                    2,
+                    CampaignId=campaign_id,
+                    CatalogId="es-feed",
+                    CatalogItemId=shared_id,
+                    CurrentPrice="19.00",
+                    Name="Spain headphones",
+                ),
+                _item(
+                    3,
+                    CampaignId=campaign_id,
+                    CatalogId="es-feed",
+                    CatalogItemId=shared_id,
+                    CurrentPrice="80.00",
+                    Name="Spain headphones later",
+                ),
+            ],
+            "usd-feed": [_item(4, CampaignId=campaign_id, CatalogId="usd-feed", CatalogItemId="USD-1")],
+        },
+    )
+    store = _Store()
+    result = _run(api, store)
+    products = _products(store)
+    doc_id = f"impact_{campaign_id}_{shared_id}"
+
+    assert set(products) == {doc_id}
+    assert products[doc_id]["newPrice"] == 19.0
+    assert products[doc_id]["catalogId"] == "es-feed"
+    assert result["counts"]["imported"] == 1
+    assert result["counts"]["catalogs"] == 1
+    requested = [path for path, _params in api.calls]
+    assert "/Catalogs/es-feed/Items" in requested
+    assert "/Catalogs/it-feed/Items" not in requested
+    assert "/Catalogs/usd-feed/Items" not in requested
+
+
+def test_empty_service_areas_follow_the_campaign():
+    market = _spain_market()
+    settings = _settings()
+    chosen = [
+        catalog["Id"]
+        for catalog in choose_catalogs(
+            [
+                {"Id": "it", "Currency": "EUR", "ServiceAreas": "ITALY"},
+                {"Id": "es", "Currency": "EUR", "ServiceAreas": ["SPAIN"]},
+                {"Id": "empty", "Currency": "EUR", "ServiceAreas": []},
+                {"Id": "blank", "Currency": "EUR", "ServiceAreas": ""},
+                {"Id": "usd", "Currency": "USD", "ServiceAreas": "SPAIN"},
+                {"Id": "eu", "Currency": "EUR", "ServiceAreas": "EUROPE"},
+            ],
+            market,
+            settings,
+        )
+    ]
+    assert chosen == ["es", "eu", "empty", "blank"]
+
+    italy_only = choose_catalogs(
+        [
+            {"Id": "it", "Currency": "EUR", "ServiceAreas": "ITALY"},
+            {"Id": "missing", "Currency": "EUR"},
+        ],
+        market,
+        settings,
+    )
+    assert [catalog["Id"] for catalog in italy_only] == ["missing"]
+
+    us_market = MarketDecision("us", ["us"], ["us"], explicitly_global=False, allowlisted=True)
+    assert choose_catalogs([{"Id": "missing", "Currency": "EUR"}], us_market, settings) == []
+
+    api = _Api(
+        campaigns=[
+            {
+                "CampaignId": "1",
+                "CampaignName": "Open ES",
+                "AdvertiserId": "a",
+                "ShippingRegions": ["SPAIN"],
+                "TrackingLink": "https://track.example/open",
+            },
+            {
+                "CampaignId": "2",
+                "CampaignName": "EU Shop",
+                "AdvertiserId": "b",
+                "ShippingRegions": ["EUROPE"],
+                "TrackingLink": "https://track.example/eu",
+            },
+        ],
+        catalogs=[
+            {"Id": "open", "CampaignId": "1", "Currency": "EUR"},
+            {"Id": "italy", "CampaignId": "2", "Currency": "EUR", "ServiceAreas": "ITALY"},
+        ],
+        items={
+            "open": [_item(1, CampaignId="1", CatalogId="open", CatalogItemId="OPEN-1")],
+            "italy": [_item(2, CampaignId="2", CatalogId="italy", CatalogItemId="IT-1", CurrentPrice="50")],
+        },
+    )
+    store = _Store()
+    result = _run(api, store)
+    assert set(_products(store)) == {"impact_1_OPEN-1"}
+    assert result["counts"]["imported"] == 1
+    assert "/Catalogs/italy/Items" not in [path for path, _params in api.calls]
+
+
+def test_suspended_contract_is_not_imported_when_the_field_is_present():
+    assert contract_is_active({"CampaignId": "1", "ShippingRegions": ["SPAIN"]}) is True
+    assert contract_is_active({"ContractStatus": "", "ShippingRegions": ["SPAIN"]}) is True
+    assert contract_is_active({"ContractStatus": "Active"}) is True
+    assert contract_is_active({"ContractStatus": "Suspended"}) is False
+
+    api = _Api(
+        campaigns=[
+            {
+                "CampaignId": "1",
+                "CampaignName": "Paused ES",
+                "AdvertiserId": "a",
+                "ShippingRegions": ["SPAIN"],
+                "ContractStatus": "Suspended",
+                "TrackingLink": "https://track.example/paused",
+            },
+            {
+                "CampaignId": "2",
+                "CampaignName": "Live ES",
+                "AdvertiserId": "b",
+                "ShippingRegions": ["SPAIN"],
+                "ContractStatus": "Active",
+                "TrackingLink": "https://track.example/live",
+            },
+            {
+                "CampaignId": "3",
+                "CampaignName": "Legacy ES",
+                "AdvertiserId": "c",
+                "ShippingRegions": ["ES"],
+                "TrackingLink": "https://track.example/legacy",
+            },
+        ],
+        catalogs=[
+            {"Id": "paused", "CampaignId": "1", "Currency": "EUR", "ServiceAreas": "SPAIN"},
+            {"Id": "live", "CampaignId": "2", "Currency": "EUR", "ServiceAreas": "SPAIN"},
+            {"Id": "legacy", "CampaignId": "3", "Currency": "EUR"},
+        ],
+        items={
+            "paused": [_item(1, CampaignId="1", CatalogId="paused", CatalogItemId="PAUSE-1")],
+            "live": [_item(2, CampaignId="2", CatalogId="live", CatalogItemId="LIVE-1")],
+            "legacy": [_item(3, CampaignId="3", CatalogId="legacy", CatalogItemId="OLD-1")],
+        },
+    )
+    store = _Store()
+    result = _run(api, store)
+    assert result["counts"]["campaigns"] == 2
+    assert result["counts"]["imported"] == 2
+    assert set(_products(store)) == {"impact_2_LIVE-1", "impact_3_OLD-1"}
+    requested = [path for path, _params in api.calls]
+    assert not any("CampaignId=1" in path or path.startswith("/Catalogs/paused") for path in requested)
+    assert all(params.get("CampaignId") != "1" for path, params in api.calls if path == "/Catalogs")
 
 
 def test_coupon_code_stays_off_the_document_when_the_partner_sent_none():
