@@ -684,3 +684,48 @@ class TestBuildDiscoveryFeed:
         ids = _section_ids(feed)
         assert len(ids) == 3
         assert len(ids) == len(set(ids))
+
+    def test_hot_deals_use_a_real_original_price_then_newest(self, mock_firestore):
+        discounted = _product(
+            id='deal',
+            store='ShopDeal',
+            discount=0,
+            price=50,
+            countries=['es'],
+            updated_at='2026-01-01T00:00:00Z',
+        )
+        discounted['oldPrice'] = 80
+        fake_percent = _product(
+            id='fake',
+            store='ShopFake',
+            discount=90,
+            price=10,
+            countries=['es'],
+            updated_at='2026-12-01T00:00:00Z',
+        )
+        rest = [
+            _product(
+                id=f'plain{i}',
+                store=f'Shop{i}',
+                discount=0,
+                price=20 + i,
+                countries=['es'],
+                updated_at=f'2026-06-{i + 1:02d}T00:00:00Z',
+            )
+            for i in range(8)
+        ]
+        docs = [_make_doc(p) for p in [discounted, fake_percent, *rest]]
+        mock_firestore.collection.return_value.where.return_value.limit.return_value.stream.return_value = iter(docs)
+
+        feed = build_discovery_feed(country='es', limit=20, day_seed=SEED, variant='A')
+        hot = feed['sections']['hotDeals']
+        assert hot
+        shown = {p['id'] for p in hot} | {p['id'] for p in feed['sections']['heroDeals']}
+        assert 'deal' in shown
+        for product in hot:
+            old = product.get('oldPrice') or 0
+            new = product.get('newPrice') or 0
+            if product['id'] == 'fake':
+                assert not old
+            if old:
+                assert old > new
