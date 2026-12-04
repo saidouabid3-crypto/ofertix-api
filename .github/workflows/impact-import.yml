@@ -1,0 +1,23 @@
+name: Impact catalog import
+
+on:
+  schedule:
+    # 05:15 and 17:15 UTC. Render free cannot run cron jobs.
+    - cron: "15 5,17 * * *"
+  workflow_dispatch:
+
+jobs:
+  import-impact:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake the API
+        run: >-
+          curl --retry 6 --retry-delay 20 --fail --show-error
+          --connect-timeout 20 --max-time 90
+          https://ofertix-api.onrender.com/health/ready
+
+      - name: Start the Impact import
+        run: >-
+          curl --fail --show-error -X POST
+          -H "X-Job-Secret: ${{ secrets.ALVENOOK_JOB_SECRET }}"
+          https://ofertix-api.onrender.com/api/jobs/import-impact

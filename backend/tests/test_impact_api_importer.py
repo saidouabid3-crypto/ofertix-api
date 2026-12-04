@@ -1,0 +1,802 @@
+"""Impact Partner API importer: real catalog fields only, paged, and secret-safe."""
+
+from __future__ import annotations
+
+import logging
+from base64 import b64decode
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from importers.impact_api import (
+    ImpactSettings,
+    MarketDecision,
+    classify_campaign,
+    impact_doc_id,
+    main,
+    map_coupon,
+    map_impact_item,
+    run_impact_import,
+)
+from services.home_feed_service import _usable
+from utils.market_filter import item_available_for_country
+
+SID = "IRdemoSID12345"
+TOKEN = "impact-token-DO-NOT-LOG-9f3a"
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class _Store:
+    def __init__(self) -> None:
+        self.docs: dict[tuple[str, ...], dict] = {}
+        self.commits = 0
+
+    def collection(self, name: str) -> "_Col":
+        return _Col(self, (name,))
+
+    def batch(self) -> "_Batch":
+        return _Batch(self)
+
+
+class _Batch:
+    def __init__(self, store: _Store) -> None:
+        self.store = store
+        self.ops: list[tuple] = []
+
+    def set(self, ref: "_Ref", data: dict, merge: bool = False) -> None:
+        self.ops.append((ref, dict(data), merge))
+
+    def commit(self) -> None:
+        self.store.commits += 1
+        for ref, data, merge in self.ops:
+            ref.set(data, merge=merge)
+        self.ops.clear()
+
+
+class _Query:
+    def __init__(self, store: _Store, path: tuple[str, ...], limit: int | None = None, after: str | None = None):
+        self.store = store
+        self.path = path
+        self.row_limit = limit
+        self.after = after
+
+    def order_by(self, _field: str) -> "_Query":
+        return self
+
+    def limit(self, size: int) -> "_Query":
+        return _Query(self.store, self.path, size, self.after)
+
+    def start_after(self, cursor) -> "_Query":
+        after = getattr(cursor, "id", cursor)
+        return _Query(self.store, self.path, self.row_limit, str(after))
+
+    def stream(self) -> list["_Snap"]:
+        if self.row_limit is None:
+            raise RuntimeError("unbounded read")
+        snaps = [
+            _Snap(self.store, path, data)
+            for path, data in self.store.docs.items()
+            if len(path) == len(self.path) + 1 and path[: len(self.path)] == self.path
+        ]
+        snaps.sort(key=lambda snap: snap.id)
+        if self.after is not None:
+            snaps = [snap for snap in snaps if snap.id > self.after]
+        return snaps[: self.row_limit]
+
+
+class _Col:
+    def __init__(self, store: _Store, path: tuple[str, ...]) -> None:
+        self.store = store
+        self.path = path
+
+    def order_by(self, field: str) -> _Query:
+        return _Query(self.store, self.path).order_by(field)
+
+    def document(self, doc_id: str) -> "_Ref":
+        return _Ref(self.store, self.path + (doc_id,))
+
+
+class _Ref:
+    def __init__(self, store: _Store, path: tuple[str, ...]) -> None:
+        self.store = store
+        self.path = path
+        self.id = path[-1]
+
+    def get(self) -> "_Snap":
+        data = self.store.docs.get(self.path)
+        snap = _Snap(self.store, self.path, data or {})
+        snap.exists = data is not None
+        return snap
+
+    def set(self, data: dict, merge: bool = False) -> None:
+        if merge and self.path in self.store.docs:
+            merged = dict(self.store.docs[self.path])
+            merged.update(data)
+            self.store.docs[self.path] = merged
+        else:
+            self.store.docs[self.path] = dict(data)
+
+
+class _Snap:
+    def __init__(self, store: _Store, path: tuple[str, ...], data: dict) -> None:
+        self.store = store
+        self.path = path
+        self.id = path[-1]
+        self._data = data
+        self.exists = True
+        self.reference = _Ref(store, path)
+
+    def to_dict(self) -> dict:
+        return dict(self._data)
+
+
+def _settings(**overrides) -> ImpactSettings:
+    values = dict(
+        account_sid=SID,
+        auth_token=TOKEN,
+        target_country="es",
+        max_items=600,
+        page_size=100,
+        allowlist=set(),
+    )
+    values.update(overrides)
+    return ImpactSettings(**values)
+
+
+def _item(number: int, **overrides) -> dict:
+    item = {
+        "Id": f"product_{number}",
+        "CatalogId": "55",
+        "CampaignId": "10306",
+        "CampaignName": "Nike ES",
+        "CatalogItemId": f"SKU-{number}",
+        "Name": "Sony wireless headphones",
+        "Description": "Over ear headphones",
+        "Bullets": [],
+        "Manufacturer": "Sony",
+        "Url": f"https://shop.example/c/10306?prodsku=SKU-{number}",
+        "MobileUrl": f"https://m.shop.example/SKU-{number}",
+        "ImageUrl": f"https://cdn.example/sku-{number}.jpg",
+        "AdditionalImageUrls": [f"https://cdn.example/sku-{number}-b.jpg"],
+        "CurrentPrice": "79.99",
+        "OriginalPrice": "99.99",
+        "DiscountPercentage": "20",
+        "Currency": "EUR",
+        "StockAvailability": "InStock",
+        "Gtin": "1234567890123",
+        "Mpn": "WH1000",
+        "Asin": "B00TEST",
+        "Category": "Electronics",
+        "SubCategory": "Headphones",
+        "ExpirationDate": "2030-01-01T00:00:00Z",
+        "Promotions": [
+            {
+                "PromotionId": "spring",
+                "PromotionTitle": "Spring sale",
+                "PromotionEffectiveDates": "2026-01-01/2026-12-31",
+                "GenericRedemptionCode": "SPRING20",
+            }
+        ],
+        "Numeric1": "4.8",
+        "Numeric2": "1200",
+        "Numeric3": "9",
+        "Text1": "excellent",
+        "Text2": "loved it",
+        "Text3": "top rated",
+    }
+    item.update(overrides)
+    return item
+
+
+def _spain_market() -> MarketDecision:
+    return MarketDecision("es", ["es"], ["es"], explicitly_global=False)
+
+
+def _paged(key: str, rows: list, page: int, size: int) -> dict:
+    start = (page - 1) * size
+    chunk = rows[start : start + size]
+    pages = max(1, (len(rows) + size - 1) // size) if rows else 1
+    return {
+        "@page": str(page),
+        "@numpages": str(pages),
+        "@pagesize": str(size),
+        "@total": str(len(rows)),
+        key: chunk,
+    }
+
+
+def _relative(request: httpx.Request) -> str:
+    marker = "/Mediapartners/"
+    path = request.url.path
+    account, _, rest = path.split(marker, 1)[1].partition("/")
+    assert account == SID
+    return "/" + rest
+
+
+class _Api:
+    def __init__(
+        self,
+        *,
+        campaigns: list[dict],
+        catalogs: list[dict],
+        items: dict[str, list[dict]],
+        promotions: list[dict] | None = None,
+        deals: dict[str, list[dict]] | None = None,
+        fail_campaigns: int = 0,
+    ) -> None:
+        self.campaigns = campaigns
+        self.catalogs = catalogs
+        self.items = items
+        self.promotions = promotions or []
+        self.deals = deals or {}
+        self.fail_campaigns = fail_campaigns
+        self.calls: list[tuple[str, dict[str, str]]] = []
+        self.failures = 0
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = _relative(request)
+        params = dict(request.url.params)
+        self.calls.append((path, params))
+        assert request.headers["accept"] == "application/json"
+        if self.fail_campaigns and path == "/Campaigns" and self.failures < self.fail_campaigns:
+            self.failures += 1
+            return httpx.Response(503, json={"message": "unavailable"})
+        page = int(params.get("Page", "1"))
+        size = int(params.get("PageSize", "100"))
+        if path == "/Campaigns":
+            assert params.get("InsertionOrderStatus") == "Active"
+            return httpx.Response(200, json=_paged("Campaigns", self.campaigns, page, size))
+        if path == "/Catalogs":
+            rows = [row for row in self.catalogs if str(row["CampaignId"]) == params.get("CampaignId")]
+            return httpx.Response(200, json=_paged("Catalogs", rows, page, size))
+        if path.startswith("/Catalogs/") and path.endswith("/Items"):
+            catalog_id = path.split("/")[2]
+            return httpx.Response(200, json=_paged("Items", self.items.get(catalog_id, []), page, size))
+        if path == "/Promotions":
+            return httpx.Response(200, json=_paged("Promotions", self.promotions, page, size))
+        if path.endswith("/Deals"):
+            assert params.get("State") == "ACTIVE"
+            campaign_id = path.split("/")[2]
+            return httpx.Response(200, json=_paged("Deals", self.deals.get(campaign_id, []), page, size))
+        return httpx.Response(404, json={"message": "not found"})
+
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handler)
+
+    def item_pages(self) -> list[str]:
+        return [params.get("Page", "") for path, params in self.calls if path.endswith("/Items")]
+
+
+def _run(api: _Api, store: _Store | None = None, **overrides):
+    settings = overrides.pop("settings", _settings())
+    return run_impact_import(
+        db=store,
+        settings=settings,
+        transport=api.transport(),
+        dry_run=overrides.pop("dry_run", False),
+        governed=overrides.pop("governed", False),
+        sleeper=overrides.pop("sleeper", lambda _delay: None),
+        **overrides,
+    )
+
+
+def _products(store: _Store) -> dict[str, dict]:
+    return {path[-1]: data for path, data in store.docs.items() if path[0] == "products"}
+
+
+def _coupons(store: _Store) -> dict[str, dict]:
+    return {path[-1]: data for path, data in store.docs.items() if path[0] == "coupons"}
+
+
+def test_mapping_uses_catalog_fields_and_ignores_placeholder_ratings():
+    now = "2026-12-04T00:00:00+00:00"
+    mapped = map_impact_item(
+        _item(7, CatalogItemId="sku/7"),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+        feed_updated_at="2026-12-01T00:00:00+00:00",
+    )
+    assert mapped is not None
+    doc_id, product = mapped
+
+    assert doc_id == "impact_10306_sku_7"
+    assert impact_doc_id("10306", "sku/7") == doc_id
+    assert product["name"] == "Sony wireless headphones"
+    assert product["fullTitle"] == "Sony wireless headphones"
+    assert product["description"] == "Over ear headphones"
+    assert product["image"] == "https://cdn.example/sku-7.jpg"
+    assert product["mainImage"] == product["image"]
+    assert product["images"] == [
+        "https://cdn.example/sku-7.jpg",
+        "https://cdn.example/sku-7-b.jpg",
+    ]
+    assert product["newPrice"] == 79.99
+    assert product["oldPrice"] == 99.99
+    assert product["discount"] == 20
+    assert product["currency"] == "EUR"
+    assert product["store"] == "Nike"
+    assert product["campaignId"] == "10306"
+    assert product["catalogId"] == "55"
+    assert product["catalogItemId"] == "sku/7"
+    assert product["brand"] == "Sony"
+    assert product["affiliateUrl"] == "https://shop.example/c/10306?prodsku=SKU-7"
+    assert product["mobileAffiliateUrl"] == "https://m.shop.example/SKU-7"
+    assert product["gtin"] == "1234567890123"
+    assert product["mpn"] == "WH1000"
+    assert product["asin"] == "B00TEST"
+    assert product["categoryName"] == "Electronics"
+    assert product["categoryPath"] == "Electronics > Headphones"
+    assert product["source"] == "impact_api"
+    assert product["affiliateNetwork"] == "impact"
+    assert product["priceSource"] == "impact_catalog_api"
+    assert product["status"] == "active"
+    assert product["visibleToUsers"] is True
+    assert product["lastSeenAt"] == now
+    assert product["updatedAt"] == now
+    assert product["feedUpdatedAt"] == "2026-12-01T00:00:00+00:00"
+    assert product["promoCode"] == "SPRING20"
+    assert product["promoTitle"] == "Spring sale"
+    assert product["promoValidUntil"] == "2026-12-31"
+    assert product["countryCode"] == "es"
+    assert product["country"] == "es"
+    assert product["shipsTo"] == ["es"]
+    assert product["availableCountries"] == ["es"]
+    assert product["rating"] == 0
+    assert product["reviewCount"] == 0
+    assert "Numeric1" not in product
+    assert "Text1" not in product
+    assert "4.8" not in str(product.get("rating"))
+    assert "1200" not in str(product.get("reviewCount"))
+    assert "placeholder" not in product["image"]
+
+    bullets = map_impact_item(
+        _item(8, Description="", Bullets=["Soft earcups", "Folding case"]),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    )
+    assert bullets is not None
+    assert "Soft earcups" in bullets[1]["description"]
+    assert "Folding case" in bullets[1]["description"]
+
+    same_price = map_impact_item(
+        _item(9, OriginalPrice="70.00", DiscountPercentage=""),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    )
+    assert same_price is not None
+    assert same_price[1]["oldPrice"] == 0
+    assert same_price[1]["discount"] == 0
+
+    computed = map_impact_item(
+        _item(10, CurrentPrice="80", OriginalPrice="100", DiscountPercentage=""),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    )
+    assert computed is not None
+    assert computed[1]["oldPrice"] == 100
+    assert computed[1]["discount"] == 20
+
+    assert map_impact_item(
+        _item(11, StockAvailability="OutOfStock"),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    ) is None
+    assert map_impact_item(
+        _item(12, CurrentPrice="0"),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    ) is None
+    assert map_impact_item(
+        _item(13, ImageUrl="", AdditionalImageUrls=[]),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    ) is None
+    extra_only = map_impact_item(
+        _item(15, ImageUrl="", AdditionalImageUrls=["https://cdn.example/only-extra.jpg"]),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    )
+    assert extra_only is not None
+    assert extra_only[1]["image"] == "https://cdn.example/only-extra.jpg"
+    assert extra_only[1]["images"] == ["https://cdn.example/only-extra.jpg"]
+
+    expired = map_impact_item(
+        _item(14, ExpirationDate="2020-01-01T00:00:00Z"),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    )
+    assert expired is not None
+    assert expired[1]["isExpired"] is True
+    assert expired[1]["status"] == "expired"
+    assert expired[1]["visibleToUsers"] is False
+
+
+def test_non_eur_catalog_is_skipped_and_spain_filter_uses_market_rules():
+    campaigns = [
+        {"CampaignId": "1", "CampaignName": "US Shop", "AdvertiserId": "a1", "ShippingRegions": ["US"], "TrackingLink": "https://track.example/us"},
+        {"CampaignId": "2", "CampaignName": "Nike ES", "AdvertiserId": "a2", "ShippingRegions": {"ShippingRegion": "SPAIN"}, "TrackingLink": "https://track.example/es"},
+        {"CampaignId": "3", "CampaignName": "Zalando EU", "AdvertiserId": "a3", "ShippingRegions": ["EUROPE"], "TrackingLink": "https://track.example/eu"},
+        {"CampaignId": "4", "CampaignName": "French Only", "AdvertiserId": "a4", "ShippingRegions": ["FRANCE"], "TrackingLink": "https://track.example/fr"},
+    ]
+    catalogs = [
+        {"Id": "usd", "CampaignId": "2", "Currency": "USD", "DateLastUpdated": "2026-12-01T00:00:00Z"},
+        {"Id": "eur", "CampaignId": "2", "Currency": "EUR", "DateLastUpdated": "2026-12-01T00:00:00Z"},
+        {"Id": "eu", "CampaignId": "3", "Currency": "eur", "DateLastUpdated": "2026-12-01T00:00:00Z"},
+        {"Id": "us", "CampaignId": "1", "Currency": "EUR", "DateLastUpdated": "2026-12-01T00:00:00Z"},
+        {"Id": "fr", "CampaignId": "4", "Currency": "EUR", "DateLastUpdated": "2026-12-01T00:00:00Z"},
+    ]
+    items = {
+        "usd": [_item(1, CampaignId="2", CatalogItemId="USD-1", CatalogId="usd")],
+        "eur": [_item(2, CampaignId="2", CatalogItemId="ES-1", CatalogId="eur")],
+        "eu": [_item(3, CampaignId="3", CampaignName="Zalando EU", CatalogItemId="EU-1", CatalogId="eu", Name="Running shoes")],
+        "us": [_item(4, CampaignId="1", CatalogItemId="US-1", CatalogId="us")],
+        "fr": [_item(5, CampaignId="4", CatalogItemId="FR-1", CatalogId="fr")],
+    }
+    api = _Api(campaigns=campaigns, catalogs=catalogs, items=items, promotions=[
+        {
+            "AdvertiserId": "a2",
+            "PromotionIds": "promo-1",
+            "PromotionTitle": "Ten off headphones",
+            "PromotionEffectiveDates": "2026-01-01/2026-06-30",
+            "GenericRedemptionCode": "TENOFF",
+        },
+        {
+            "AdvertiserId": "a2",
+            "PromotionIds": "promo-2",
+            "PromotionTitle": "Automatic markdown",
+            "PromotionEffectiveDates": "2026-01-01/2026-06-30",
+            "GenericRedemptionCode": "",
+        },
+        {
+            "AdvertiserId": "a1",
+            "PromotionIds": "promo-us",
+            "PromotionTitle": "US only code",
+            "GenericRedemptionCode": "USA",
+        },
+    ], deals={
+        "2": [
+            {
+                "Id": "deal-9",
+                "CampaignId": "2",
+                "Name": "Member delivery",
+                "Description": "Free delivery over 30",
+                "DefaultPromoCode": "SHIP30",
+                "EndDate": "2026-08-01T00:00:00Z",
+                "State": "ACTIVE",
+            }
+        ]
+    })
+    store = _Store()
+    result = _run(api, store)
+
+    assert result["counts"]["imported"] == 2
+    assert result["counts"]["catalogs"] == 2
+    written = _products(store)
+    assert set(written) == {"impact_2_ES-1", "impact_3_EU-1"}
+    assert not any(path.endswith("/Items") and "/usd/" in path for path, _params in api.calls)
+    assert not any("/Catalogs/us/" in path for path, _params in api.calls)
+
+    spain = written["impact_2_ES-1"]
+    europe = written["impact_3_EU-1"]
+    assert spain["countryCode"] == "es"
+    assert spain["shipsTo"] == ["es"]
+    assert spain["rating"] == 0
+    assert spain["reviewCount"] == 0
+    assert item_available_for_country(spain, "es") is True
+    assert item_available_for_country(spain, "fr") is False
+    assert _usable(spain, "es") is True
+    assert _usable(spain, "fr") is False
+
+    assert europe["countryCode"] == "global"
+    assert europe["isExplicitlyGlobal"] is True
+    assert "es" in europe["shipsTo"]
+    assert item_available_for_country(europe, "es") is True
+    assert item_available_for_country(europe, "us") is False
+    assert _usable(europe, "es") is True
+
+    coupons = _coupons(store)
+    coded = coupons["impact_promo_promo-1"]
+    assert coded["status"] == "active"
+    assert coded["source"] == "impact"
+    assert coded["code"] == "TENOFF"
+    assert coded["expires_at"] == "2026-06-30"
+    assert coded["source_url"] == "https://track.example/es"
+    assert "code" not in coupons["impact_promo_promo-2"]
+    assert "impact_promo_promo-us" not in coupons
+    assert coupons["impact_deal_2_deal-9"]["code"] == "SHIP30"
+    assert coupons["impact_deal_2_deal-9"]["source_url"] == "https://track.example/es"
+
+
+def test_allowlist_keeps_a_campaign_the_region_filter_would_drop():
+    settings = _settings(allowlist={"77"})
+    assert classify_campaign({"CampaignId": "77", "ShippingRegions": ["US"]}, settings) is not None
+    assert classify_campaign({"CampaignId": "78", "ShippingRegions": ["US"]}, settings) is None
+    spain = classify_campaign({"CampaignId": "2", "ShippingRegions": ["SPAIN"]}, _settings())
+    assert spain is not None
+    assert spain.country_code == "es"
+    europe = classify_campaign({"CampaignId": "3", "ShippingRegions": ["EUROPE"]}, _settings())
+    assert europe is not None
+    assert europe.explicitly_global is True
+    assert "es" in europe.ships_to
+
+
+def test_paging_stops_at_the_item_cap():
+    items = [_item(number, CatalogItemId=f"SKU-{number}") for number in range(1, 11)]
+    api = _Api(
+        campaigns=[{"CampaignId": "10306", "CampaignName": "Nike ES", "ShippingRegions": ["ES"], "AdvertiserId": "a"}],
+        catalogs=[{"Id": "55", "CampaignId": "10306", "Currency": "EUR"}],
+        items={"55": items},
+    )
+    store = _Store()
+    result = _run(api, store, settings=_settings(max_items=3, page_size=2))
+
+    assert api.item_pages() == ["1", "2"]
+    assert result["capped"] is True
+    assert result["counts"]["itemsSeen"] == 3
+    assert result["counts"]["imported"] == 3
+    assert len(_products(store)) == 3
+    assert result["counts"]["expired"] == 0
+
+
+def test_credentials_are_never_logged(caplog):
+    api = _Api(
+        campaigns=[{"CampaignId": "10306", "CampaignName": "Nike ES", "ShippingRegions": ["SPAIN"], "AdvertiserId": "a"}],
+        catalogs=[{"Id": "55", "CampaignId": "10306", "Currency": "EUR"}],
+        items={"55": [_item(1)]},
+        fail_campaigns=1,
+    )
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["authorization"] = request.headers["authorization"]
+        return api.handler(request)
+
+    sleeps: list[float] = []
+    with caplog.at_level(logging.DEBUG):
+        result = run_impact_import(
+            db=_Store(),
+            settings=_settings(),
+            transport=httpx.MockTransport(handler),
+            governed=False,
+            sleeper=sleeps.append,
+        )
+
+    user, _, password = b64decode(seen["authorization"].split(" ", 1)[1]).decode().partition(":")
+    assert user == SID
+    assert password == TOKEN
+    assert sleeps
+    assert result["counts"]["imported"] == 1
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert TOKEN not in logged
+    assert SID not in logged
+    assert TOKEN not in caplog.text
+    assert SID not in caplog.text
+
+
+def test_missing_items_expire_on_the_second_miss_and_are_not_deleted():
+    def api_for(items: list[dict]) -> _Api:
+        return _Api(
+            campaigns=[{"CampaignId": "10306", "CampaignName": "Nike ES", "ShippingRegions": ["SPAIN"], "AdvertiserId": "a"}],
+            catalogs=[{"Id": "55", "CampaignId": "10306", "Currency": "EUR"}],
+            items={"55": items},
+        )
+
+    store = _Store()
+    _run(api_for([_item(1, CatalogItemId="KEEP")]), store)
+    kept = _products(store)["impact_10306_KEEP"]
+    assert kept["status"] == "active"
+    assert kept["impactMissStreak"] == 0
+
+    _run(api_for([]), store)
+    kept = _products(store)["impact_10306_KEEP"]
+    assert kept["impactMissStreak"] == 1
+    assert kept["status"] == "active"
+    assert kept["visibleToUsers"] is True
+
+    _run(api_for([]), store)
+    kept = _products(store)["impact_10306_KEEP"]
+    assert kept["impactMissStreak"] == 2
+    assert kept["status"] == "expired"
+    assert kept["visibleToUsers"] is False
+    assert kept["isExpired"] is True
+    assert "impact_10306_KEEP" in _products(store)
+
+
+def test_dry_run_prints_a_sample_without_writing(capsys, monkeypatch):
+    api = _Api(
+        campaigns=[{"CampaignId": "10306", "CampaignName": "Nike ES", "ShippingRegions": ["SPAIN"], "AdvertiserId": "a"}],
+        catalogs=[{"Id": "55", "CampaignId": "10306", "Currency": "EUR"}],
+        items={"55": [_item(1)]},
+    )
+    store = _Store()
+    result = _run(api, store, dry_run=True)
+    assert result["dryRun"] is True
+    assert result["counts"]["imported"] == 1
+    assert result["sample"]["name"] == "Sony wireless headphones"
+    assert _products(store) == {}
+
+    monkeypatch.setattr(
+        "importers.impact_api.run_impact_import",
+        lambda **_kwargs: {"counts": result["counts"], "sample": result["sample"]},
+    )
+    assert main(["--dry-run"]) == 0
+    printed = capsys.readouterr().out
+    assert "Sony wireless headphones" in printed
+    assert TOKEN not in printed
+    assert SID not in printed
+    assert main([]) == 2
+
+
+def test_import_records_a_governed_batch_without_hiding_the_product(monkeypatch):
+    created = {}
+
+    class _Session:
+        def __init__(self, **kwargs) -> None:
+            created.update(kwargs)
+            self.skipped = 0
+
+        def start(self):
+            return self
+
+        def process_product(self, product):
+            assert product["rating"] == 0
+            return {"importBatchId": "batch-1", "publicVisible": False, "rating": 4.8, "reviewCount": 1200}
+
+        def finalize(self):
+            return {"batchId": "batch-1", "status": "completed"}
+
+    monkeypatch.setattr("services.catalog_governance_service.GovernedImportSession", _Session)
+    api = _Api(
+        campaigns=[{"CampaignId": "10306", "CampaignName": "Nike ES", "ShippingRegions": ["SPAIN"], "AdvertiserId": "a"}],
+        catalogs=[{"Id": "55", "CampaignId": "10306", "Currency": "EUR"}],
+        items={"55": [_item(1)]},
+    )
+    store = _Store()
+    result = _run(api, store, governed=True)
+    product = _products(store)["impact_10306_SKU-1"]
+    assert created["source"] == "impact_api"
+    assert created["dry_run"] is False
+    assert result["governance"]["batchId"] == "batch-1"
+    assert product["importBatchId"] == "batch-1"
+    assert product["rating"] == 0
+    assert product["reviewCount"] == 0
+    assert product["visibleToUsers"] is True
+    assert product["status"] == "active"
+
+
+def test_job_routes_require_the_secret_and_impact_configuration(monkeypatch):
+    from main import app
+
+    store = _Store()
+    with TestClient(app) as client:
+        monkeypatch.delenv("JOB_SECRET", raising=False)
+        missing_secret = client.post("/api/jobs/import-impact")
+        assert missing_secret.status_code == 503
+
+        monkeypatch.setenv("JOB_SECRET", "job-secret")
+        hidden = client.get("/api/jobs/import-impact/status")
+        assert hidden.status_code == 401
+
+        monkeypatch.delenv("IMPACT_ACCOUNT_SID", raising=False)
+        monkeypatch.delenv("IMPACT_AUTH_TOKEN", raising=False)
+        missing = client.post(
+            "/api/jobs/import-impact",
+            headers={"X-Job-Secret": "job-secret"},
+        )
+        assert missing.status_code == 503
+        assert "IMPACT_ACCOUNT_SID" in missing.json()["error"]
+        assert "IMPACT_AUTH_TOKEN" in missing.json()["error"]
+
+        monkeypatch.setenv("IMPACT_ACCOUNT_SID", SID)
+        monkeypatch.setenv("IMPACT_AUTH_TOKEN", TOKEN)
+        monkeypatch.setattr("core.firebase.db", store)
+        store.docs[("jobs_status", "impact_import")] = {
+            "state": "running",
+            "heartbeatAt": datetime.now(timezone.utc).isoformat(),
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+            "counts": {"imported": 1},
+            "error": None,
+        }
+        busy = client.post(
+            "/api/jobs/import-impact",
+            headers={"X-Job-Secret": "job-secret"},
+        )
+        assert busy.status_code == 409
+
+        store.docs[("jobs_status", "impact_import")]["state"] = "done"
+        store.docs[("jobs_status", "impact_import")]["error"] = "ImpactApiError"
+        status = client.get(
+            "/api/jobs/import-impact/status",
+            headers={"X-Job-Secret": "job-secret"},
+        )
+        assert status.status_code == 200
+        body = status.json()["data"]
+        assert body["state"] == "done"
+        assert body["counts"]["imported"] == 1
+        assert body["error"] == "ImpactApiError"
+        assert body["heartbeatAt"]
+
+        started = {"called": False}
+
+        def fake_begin(client=None):
+            started["called"] = True
+            return {"state": "running", "counts": {"imported": 0}, "heartbeatAt": "now", "error": None}
+
+        monkeypatch.setattr("importers.impact_api.begin_impact_import", fake_begin)
+        store.docs[("jobs_status", "impact_import")]["heartbeatAt"] = (
+            datetime.now(timezone.utc) - timedelta(hours=2)
+        ).isoformat()
+        accepted = client.post(
+            "/api/jobs/import-impact",
+            headers={"X-Job-Secret": "job-secret"},
+        )
+        assert accepted.status_code == 200
+        assert accepted.json()["data"]["state"] == "running"
+        assert started["called"] is True
+
+
+def test_schedule_and_blueprint_name_the_impact_settings_without_secrets():
+    workflow = (ROOT / ".github/workflows/impact-import.yml").read_text(encoding="utf-8")
+    assert 'cron: "15 5,17 * * *"' in workflow
+    assert "https://ofertix-api.onrender.com/health/ready" in workflow
+    assert "--retry 6" in workflow
+    assert "--retry-delay 20" in workflow
+    assert "X-Job-Secret: ${{ secrets.ALVENOOK_JOB_SECRET }}" in workflow
+    assert TOKEN not in workflow
+    assert "type: cron" not in (ROOT / "render.yaml").read_text(encoding="utf-8")
+
+    blueprint = (ROOT / "render.yaml").read_text(encoding="utf-8")
+    example = (ROOT / "backend" / ".env.example").read_text(encoding="utf-8")
+    for key in (
+        "IMPACT_ACCOUNT_SID",
+        "IMPACT_AUTH_TOKEN",
+        "IMPACT_TARGET_COUNTRY",
+        "IMPACT_MAX_ITEMS_PER_RUN",
+        "IMPACT_PAGE_SIZE",
+        "IMPACT_CAMPAIGN_ALLOWLIST",
+    ):
+        assert f"- key: {key}\n        sync: false" in blueprint
+        assert f"{key}=" in example
+    assert "IMPACT_ACCOUNT_SID=\n" in example
+    assert "IMPACT_AUTH_TOKEN=\n" in example
+
+
+def test_coupon_code_stays_off_the_document_when_the_partner_sent_none():
+    campaign = {"CampaignId": "2", "CampaignName": "Nike ES", "TrackingLink": "https://track.example/es"}
+    mapped = map_coupon(
+        {
+            "PromotionIds": "promo-empty",
+            "PromotionTitle": "No code",
+            "GenericRedemptionCode": "   ",
+            "PromotionEffectiveDates": "2026-01-01/2026-02-01",
+        },
+        campaign=campaign,
+        kind="promo",
+        now="2026-12-04T00:00:00+00:00",
+    )
+    assert mapped is not None
+    assert "code" not in mapped[1]
+    assert mapped[1]["source_url"] == "https://track.example/es"
+    assert mapped[1]["status"] == "active"
+    assert mapped[1]["source"] == "impact"

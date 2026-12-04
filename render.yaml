@@ -1,7 +1,7 @@
 # Render Blueprint for the Ofertix API (free web service, Frankfurt).
 # Apply from the dashboard: New > Blueprint, then fill the sync:false secrets.
-# No cron jobs: the free plan does not run them. Use POST /api/jobs/* later
-# with the generated JOB_SECRET from an external scheduler if you add one.
+# No cron jobs: the free plan does not run them. GitHub Actions calls
+# POST /api/jobs/import-impact with JOB_SECRET (see impact-import.yml).
 
 services:
   - type: web
@@ -176,6 +176,21 @@ services:
       - key: ONESIGNAL_REST_API_KEY
         sync: false
       - key: IMPACT_FEED_PATH
+        sync: false
+      # Impact Partner API. Paste the account SID and auth token in the dashboard.
+      # The other values can stay empty: the importer defaults to Spain, 100 per
+      # page, and 600 items per run.
+      - key: IMPACT_ACCOUNT_SID
+        sync: false
+      - key: IMPACT_AUTH_TOKEN
+        sync: false
+      - key: IMPACT_TARGET_COUNTRY
+        sync: false
+      - key: IMPACT_MAX_ITEMS_PER_RUN
+        sync: false
+      - key: IMPACT_PAGE_SIZE
+        sync: false
+      - key: IMPACT_CAMPAIGN_ALLOWLIST
         sync: false
       - key: CASHBACK_PROVIDER
         sync: false

@@ -221,3 +221,54 @@ async def purge_catalog(
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     return await asyncio.to_thread(_start)
+
+
+@router.get("/import-impact/status")
+async def import_impact_status(
+    x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
+) -> dict:
+    """Return jobs_status/impact_import. Requires X-Job-Secret."""
+    _verify_secret(x_job_secret)
+    from core.firebase import db
+    from importers.impact_api import read_impact_status
+
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Firestore is not configured for Impact import.",
+        )
+    return await asyncio.to_thread(read_impact_status, db)
+
+
+@router.post("/import-impact")
+async def import_impact_catalog(
+    x_job_secret: str | None = Header(default=None, alias="X-Job-Secret"),
+) -> dict:
+    """
+    Start an Impact Partner API catalog import on a background thread.
+
+    Requires X-Job-Secret. Returns as soon as the run is claimed.
+    Poll GET /api/jobs/import-impact/status.
+    Returns 409 when a run is already in progress, and 503 when the
+    IMPACT_ACCOUNT_SID or IMPACT_AUTH_TOKEN configuration is missing.
+    """
+    _verify_secret(x_job_secret)
+    from importers.impact_api import (
+        ImpactConfigError,
+        ImpactImportBusy,
+        ImpactNotReady,
+        begin_impact_import,
+    )
+
+    def _start() -> dict:
+        try:
+            return begin_impact_import()
+        except ImpactImportBusy as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except (ImpactConfigError, ImpactNotReady) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+
+    return await asyncio.to_thread(_start)
