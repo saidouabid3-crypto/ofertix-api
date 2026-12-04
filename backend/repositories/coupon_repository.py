@@ -1,8 +1,24 @@
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 from core.firebase import get_collection
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    text = str(value).strip()
+    return text or None
 
 
 class CouponRepository:
@@ -43,7 +59,7 @@ class CouponRepository:
             if store and store.lower() not in str(data.get('store', '')).lower():
                 continue
             items.append(self._normalize(data))
-        items.sort(key=lambda x: (int(x.get('trust_score', 50)), int(x.get('hot_score', 50)), str(x.get('created_at', ''))), reverse=True)
+        items.sort(key=lambda x: (_as_int(x.get('trust_score'), 50), _as_int(x.get('hot_score'), 50), str(x.get('created_at') or '')), reverse=True)
         return items[:limit]
 
     def verify(self, coupon_id: str, works: bool) -> Optional[dict]:
@@ -67,16 +83,23 @@ class CouponRepository:
         return self._normalize(data)
 
     def _normalize(self, data: dict) -> dict:
-        data['description'] = data.get('description') or ''
-        data['discount_label'] = data.get('discount_label') or ''
-        data['source_url'] = data.get('source_url') or None
-        data['expires_at'] = data.get('expires_at') or None
-        data['verified_works'] = int(data.get('verified_works', 0))
-        data['verified_failed'] = int(data.get('verified_failed', 0))
-        data['trust_score'] = int(data.get('trust_score', 50))
-        data['hot_votes'] = int(data.get('hot_votes', 0))
-        data['cold_votes'] = int(data.get('cold_votes', 0))
-        data['hot_score'] = int(data.get('hot_score', 50))
+        data['title'] = str(data.get('title') or '').strip()
+        data['store'] = str(data.get('store') or '').strip()
+        code = _as_text(data.get('code'))
+        # A deal with only a tracking link is still a deal. Do not invent a code.
+        data['code'] = code
+        data['description'] = str(data.get('description') or '')
+        data['discount_label'] = str(data.get('discount_label') or '')
+        data['source_url'] = _as_text(data.get('source_url'))
+        data['expires_at'] = _as_text(data.get('expires_at'))
+        data['created_at'] = _as_text(data.get('created_at')) or _as_text(data.get('updated_at'))
+        data['updated_at'] = _as_text(data.get('updated_at')) or data['created_at']
+        data['verified_works'] = _as_int(data.get('verified_works', 0))
+        data['verified_failed'] = _as_int(data.get('verified_failed', 0))
+        data['trust_score'] = _as_int(data.get('trust_score', 50), 50)
+        data['hot_votes'] = _as_int(data.get('hot_votes', 0))
+        data['cold_votes'] = _as_int(data.get('cold_votes', 0))
+        data['hot_score'] = _as_int(data.get('hot_score', 50), 50)
         return data
 
 

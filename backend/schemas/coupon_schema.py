@@ -40,7 +40,8 @@ class CouponCreate(BaseModel):
 class CouponOut(BaseModel):
     id: str
     title: str
-    code: str
+    # Impact deals often have a tracking link and no redemption code.
+    code: Optional[str] = None
     store: str
     description: str = ''
     country: str = 'ES'
@@ -56,8 +57,8 @@ class CouponOut(BaseModel):
     hot_votes: int = 0
     cold_votes: int = 0
     hot_score: int = 50
-    created_at: datetime
-    updated_at: datetime
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
 
 
 class CouponListResponse(BaseModel):

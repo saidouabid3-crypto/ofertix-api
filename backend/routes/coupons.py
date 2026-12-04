@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import ValidationError
 
 from core.auth import require_active_user
 from schemas.coupon_schema import CouponCreate, CouponListResponse, CouponOut, CouponVerifyCreate
@@ -13,7 +14,14 @@ async def list_coupons(
     store: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=100),
 ):
-    return coupon_service.list(country=country, store=store, limit=limit)
+    payload = coupon_service.list(country=country, store=store, limit=limit)
+    items = []
+    for raw in payload.get('items') or []:
+        try:
+            items.append(CouponOut.model_validate(raw))
+        except ValidationError:
+            continue
+    return {'items': items}
 
 
 @router.post('', response_model=CouponOut)
