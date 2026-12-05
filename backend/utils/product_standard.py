@@ -5,7 +5,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from core.elite_categories import classify_elite_category
+from core.elite_categories import ELITE_CATEGORIES, classify_elite_category
 from core.image_validator import filter_valid_images_sync
 from utils.price_period import price_period_fields
 
@@ -128,7 +128,19 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
     except Exception:
         images = images_raw[:3]
 
-    category, confidence, reason = classify_elite_category({**item, 'name': name, 'title': full_title})
+    stored = str(item.get('categoryGroup') or '').strip().lower()
+    other = str(item.get('category') or '').strip().lower()
+    # Import already stored the English key on both fields. Home builds the
+    # feed from that snapshot; classifying every description again is the
+    # work that kept /home-feed open after the Firestore read had finished.
+    if stored in ELITE_CATEGORIES and stored == other and stored != 'general':
+        try:
+            confidence = float(item.get('categoryConfidence') or 0.9)
+        except (TypeError, ValueError):
+            confidence = 0.9
+        category, confidence, reason = stored, max(0.0, min(confidence, 1.0)), 'stored'
+    else:
+        category, confidence, reason = classify_elite_category({**item, 'name': name, 'title': full_title})
 
     price = _number(item.get('newPrice') or item.get('price') or item.get('sale_price'))
     old = _number(item.get('oldPrice') or item.get('old_price') or item.get('original_price'))

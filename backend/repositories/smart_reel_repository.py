@@ -156,15 +156,19 @@ class SmartReelRepository:
             data = self._normalize_reel(data)
             if not is_public_feed_reel(data):
                 continue
-            data = self._attach_social_state(data, viewer_id=viewer_id)
             items.append(data)
         items.sort(key=lambda r: (int(r.get('hot_score', 50)), int(r.get('deal_score', 0)), str(r.get('created_at') or '')), reverse=True)
         if cursor:
             cursor_index = next((i for i, item in enumerate(items) if item.get('id') == cursor), -1)
             if cursor_index >= 0:
                 items = items[cursor_index + 1:]
-        docs_to_return = items[:limit]
         has_more = len(items) > limit
+        # Social flags are point reads. Attach them only to the page we return,
+        # not to every approved reel that was loaded for sorting.
+        docs_to_return = [
+            self._attach_social_state(dict(item), viewer_id=viewer_id)
+            for item in items[:limit]
+        ]
         next_cursor = docs_to_return[-1]['id'] if has_more and docs_to_return else None
         return docs_to_return, next_cursor, has_more
 

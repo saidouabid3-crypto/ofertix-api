@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -354,19 +353,20 @@ def _fetch_usable_products(market: str, read_limit: int) -> list[dict[str, Any]]
     safe_stream enforces the limit and propagates ResourceExhausted so the
     cache layer can serve stale data instead of returning an empty feed.
     """
-    from services.listing_snapshot import memory_catalog, product_page
+    from services.listing_snapshot import feed_window
 
-    cached_rows = memory_catalog()
-    if cached_rows is None and db is not None:
-        # One snapshot document, not the first several hundred product docs.
-        cached_rows = product_page(db)
+    # The snapshot window (or a short id-range sample). Never the 800-document
+    # visible-catalog read: that stream was a few seconds, then preparing
+    # every document kept the request open past 80s.
+    cached_rows = feed_window(db)
     if cached_rows is not None:
         raw_rows = [dict(row) for row in cached_rows]
     else:
+        fallback_cap = min(max(int(read_limit or 1), 1), 80)
         try:
             docs = safe_stream(
                 db.collection('products').where('visibleToUsers', '==', True),
-                limit=read_limit,
+                limit=fallback_cap,
                 context='discovery_feed',
                 route='/home-feed',
                 collection='products',
@@ -374,7 +374,7 @@ def _fetch_usable_products(market: str, read_limit: int) -> list[dict[str, Any]]
         except FailedPrecondition:
             docs = safe_stream(
                 db.collection('products'),
-                limit=read_limit,
+                limit=fallback_cap,
                 context='discovery_feed_fallback',
                 route='/home-feed',
                 collection='products',
@@ -423,10 +423,10 @@ def build_discovery_feed(
     """
     market = normalize_market(country)
     seen_set: set[str] = set((seen_ids or [])[:50])
-    # Walk past the first page so a large catalog is not invisible.
-    # Hard ceiling stays in CATALOG_SCAN_LIMIT (default 2000, max 5000).
-    scan_cap = min(max(int(os.getenv("CATALOG_SCAN_LIMIT", "2000") or 2000), 300), 5000)
-    read_limit = min(scan_cap, max(300, limit * 20))
+    # Fallback only, when no snapshot and no id-range sample exist.
+    # The old limit was max(300, limit * 20) capped at 2000, which read 800
+    # full products for the default Home request.
+    read_limit = 80
 
     all_products = _fetch_usable_products(market, read_limit)
 

@@ -451,12 +451,36 @@ def memory_index() -> list[dict[str, Any]] | None:
 
 
 def memory_catalog() -> list[dict[str, Any]] | None:
-    """In-memory index or page, for the home feed. Does not touch Firestore."""
+    """In-memory index or page. Does not touch Firestore."""
     rows = memory_index()
     if rows is not None:
         return rows
     page, _fresh = _memory.page()
     return page
+
+
+def feed_window(client: Any) -> list[dict[str, Any]] | None:
+    """Rows for /home-feed: the precomputed page, never the whole catalog.
+
+    The in-memory search index can hold every visible product. Scoring that
+    list on a request is what made /home-feed run past 80s. This returns the
+    interleaved window (one snapshot document, or the same window cut from
+    the index already in memory).
+    """
+    page, _fresh = _memory.page()
+    if page is not None:
+        return page
+    index = memory_index()
+    if index is not None:
+        return select_window(index) if index else []
+    loaded = product_page(client)
+    if loaded is not None:
+        return loaded
+    sample = fast_sample(client)
+    if sample is not None:
+        schedule_rebuild(client)
+        return sample if len(sample) <= MAX_WINDOW else select_window(sample)
+    return None
 
 
 def _cheap_score(row: dict[str, Any]) -> float:
