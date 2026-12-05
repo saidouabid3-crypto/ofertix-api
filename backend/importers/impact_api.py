@@ -1707,10 +1707,12 @@ def _mark_finished(client: Any, result: dict[str, Any], error: str | None) -> di
     current["heartbeatAt"] = current["finishedAt"]
     try:  # new products should show up without waiting for the cache TTL
         from services.catalog_snapshot import invalidate
+        from services.listing_snapshot import schedule_rebuild
         from services.ttl_cache import public_cache
 
         invalidate()
         public_cache.invalidate("coupons_active:")
+        schedule_rebuild(client)
     except Exception:
         logger.warning("Could not clear the catalog cache after import")
     return _write_status(client, current)

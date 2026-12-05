@@ -354,27 +354,39 @@ def _fetch_usable_products(market: str, read_limit: int) -> list[dict[str, Any]]
     safe_stream enforces the limit and propagates ResourceExhausted so the
     cache layer can serve stale data instead of returning an empty feed.
     """
-    try:
-        docs = safe_stream(
-            db.collection('products').where('visibleToUsers', '==', True),
-            limit=read_limit,
-            context='discovery_feed',
-            route='/home-feed',
-            collection='products',
-        )
-    except FailedPrecondition:
-        docs = safe_stream(
-            db.collection('products'),
-            limit=read_limit,
-            context='discovery_feed_fallback',
-            route='/home-feed',
-            collection='products',
-        )
+    from services.listing_snapshot import memory_catalog, product_page
+
+    cached_rows = memory_catalog()
+    if cached_rows is None and db is not None:
+        # One snapshot document, not the first several hundred product docs.
+        cached_rows = product_page(db)
+    if cached_rows is not None:
+        raw_rows = [dict(row) for row in cached_rows]
+    else:
+        try:
+            docs = safe_stream(
+                db.collection('products').where('visibleToUsers', '==', True),
+                limit=read_limit,
+                context='discovery_feed',
+                route='/home-feed',
+                collection='products',
+            )
+        except FailedPrecondition:
+            docs = safe_stream(
+                db.collection('products'),
+                limit=read_limit,
+                context='discovery_feed_fallback',
+                route='/home-feed',
+                collection='products',
+            )
+        raw_rows = []
+        for doc in docs:
+            raw = doc.to_dict() or {}
+            raw['id'] = doc.id
+            raw_rows.append(raw)
 
     products: list[dict[str, Any]] = []
-    for doc in docs:
-        raw = doc.to_dict() or {}
-        raw['id'] = doc.id
+    for raw in raw_rows:
 
         # Use the same normalization + eligibility path as /products
         item = prepare_public_product(raw, market)

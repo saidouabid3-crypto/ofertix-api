@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime
 from typing import Any, Optional
 from uuid import uuid4
@@ -48,14 +50,37 @@ class CouponRepository:
 
     def list(self, country: Optional[str] = None, store: Optional[str] = None, limit: int = 50) -> list[dict]:
         limit = max(1, min(limit, 100))
+        from services.listing_snapshot import COUPON_FIELDS, coupon_page
+
+        client = getattr(self.collection, '_client', None)
+        snapshot = coupon_page(client)
+        if snapshot is not None:
+            return self._filter_coupons(snapshot, country, store, limit)
+
         from services.ttl_cache import cached, owner_id
 
-        query = self.collection.where('status', '==', 'active').limit(200)
+        # Cap the cold read. Active Impact docs can be large; the steady path
+        # is the one-document snapshot rebuilt after import.
+        read_cap = min(max(limit, 20), 40)
+        query = self.collection.where('status', '==', 'active').limit(read_cap)
+        select = getattr(query, 'select', None)
+        if callable(select):
+            try:
+                query = select(list(COUPON_FIELDS))
+            except Exception:
+                pass
         docs = cached(f'coupons_active:{owner_id(self.collection)}', lambda: list(query.stream()))
         items = []
         for doc in docs:
             data = doc.to_dict() or {}
             data['id'] = data.get('id') or doc.id
+            items.append(data)
+        return self._filter_coupons(items, country, store, limit)
+
+    def _filter_coupons(self, rows: list[dict], country: Optional[str], store: Optional[str], limit: int) -> list[dict]:
+        items = []
+        for data in rows:
+            data = dict(data)
             if country and str(data.get('country', '')).upper() != country.upper():
                 continue
             if store and store.lower() not in str(data.get('store', '')).lower():

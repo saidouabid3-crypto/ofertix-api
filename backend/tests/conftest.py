@@ -18,5 +18,17 @@ def _fresh_public_cache():
     from services.ttl_cache import public_cache
 
     public_cache.invalidate("")
+    try:
+        from services.listing_snapshot import reset_listing_state
+
+        reset_listing_state()
+    except Exception:
+        pass
     yield
     public_cache.invalidate("")
+    try:
+        from services.listing_snapshot import reset_listing_state
+
+        reset_listing_state()
+    except Exception:
+        pass

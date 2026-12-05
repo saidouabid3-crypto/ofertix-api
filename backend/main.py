@@ -58,6 +58,14 @@ async def lifespan(app: FastAPI):
             scheduler_service.start()
         except Exception:
             logger.exception("Scheduler failed to start; API will keep serving without background jobs")
+    try:
+        from services.listing_snapshot import warm_in_background
+
+        # Loads the stored page into memory. It does not scan, and /health
+        # does not wait for it.
+        warm_in_background(firestore_db)
+    except Exception:
+        logger.exception("Catalog warmup failed to start")
     yield
     scheduler_service.shutdown()
     redis_client.close()
