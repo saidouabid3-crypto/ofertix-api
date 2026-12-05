@@ -95,7 +95,10 @@ def paged_product_docs(client: Any, *, limit: int, start_after: str | None = Non
             size = min(page_size, limit - state["read"])
             query = client.collection("products").order_by("__name__")
             if cursor_id:
-                query = query.start_after(client.collection("products").document(cursor_id))
+                # start_after accepts a snapshot or field values. A bare
+                # DocumentReference raises "has no len()".
+                name = client.collection("products").document(cursor_id)
+                query = query.start_after({"__name__": name})
             docs = list(query.limit(size).stream())
             if not docs:
                 state["exhausted"] = True

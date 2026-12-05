@@ -408,6 +408,11 @@ def test_recategorize_pages_are_bounded():
     docs, state = paged_product_docs(store, limit=5, page_size=2)
     assert len(list(docs)) == 5
     assert state["exhausted"] is False and state["last_id"] == "p4"
-    docs, state = paged_product_docs(store, limit=5, start_after="p4", page_size=2)
+    # Pages advance with a document-name value, not a bare DocumentReference.
+    assert [cursor["__name__"].id for cursor in store.cursors] == ["p1", "p3"]
+    next_cursor = state["last_id"]
+    docs, state = paged_product_docs(store, limit=5, start_after=next_cursor, page_size=2)
     assert [d.id for d in docs] == ["p5", "p6"]
     assert state["exhausted"] is True
+    assert all(isinstance(cursor, dict) and set(cursor) == {"__name__"} for cursor in store.cursors)
+    assert store.cursors[2]["__name__"].id == next_cursor
