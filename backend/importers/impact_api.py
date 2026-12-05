@@ -123,6 +123,10 @@ class ImpactSettings:
     max_items_per_catalog: int = DEFAULT_MAX_ITEMS_PER_CATALOG
     page_size: int = DEFAULT_PAGE_SIZE
     allowlist: set[str] = field(default_factory=set)
+    # Tokens that should be fetched before USD/global catalogs. A 3-letter
+    # token is a currency, EU means an EU-wide service area, and a 2-letter
+    # token is a country. This never converts a price.
+    catalog_priority: tuple[str, ...] = ("EUR", "ES", "EU")
 
     def secrets(self) -> list[str]:
         return [self.account_sid, self.auth_token]
@@ -164,6 +168,7 @@ def load_settings() -> ImpactSettings:
         max_items_per_catalog=_positive_int("IMPACT_MAX_ITEMS_PER_CATALOG", DEFAULT_MAX_ITEMS_PER_CATALOG),
         page_size=min(200, _positive_int("IMPACT_PAGE_SIZE", DEFAULT_PAGE_SIZE)),
         allowlist=_allowlist(os.getenv("IMPACT_CAMPAIGN_ALLOWLIST", "")),
+        catalog_priority=_priority_tokens(os.getenv("IMPACT_CATALOG_PRIORITY", "")),
     )
 
 
@@ -180,6 +185,20 @@ def _positive_int(name: str, default: int) -> int:
 
 def _allowlist(raw: str) -> set[str]:
     return {part.strip() for part in re.split(r"[,;\s]+", raw) if part.strip()}
+
+
+def _priority_tokens(raw: str) -> tuple[str, ...]:
+    """IMPACT_CATALOG_PRIORITY=EUR,ES,EU. Empty means that default."""
+    tokens: list[str] = []
+    for part in raw.split(","):
+        token = part.strip().upper()
+        if token in {"SPAIN", "ESP", "ESPAÑA", "ESPANA"}:
+            token = "ES"
+        if token in {"EUROPE", "EUROPEANUNION", "EEA"}:
+            token = "EU"
+        if token and token not in tokens:
+            tokens.append(token)
+    return tuple(tokens) or ("EUR", "ES", "EU")
 
 
 def _iso(moment: datetime | None = None) -> str:
@@ -588,13 +607,28 @@ def _promotion_end(value: Any) -> str:
 def _redemption_code(record: dict[str, Any]) -> str:
     """Code only when the partner published one.
 
-    Promotions use GenericRedemptionCode. Deals publish DefaultPromoCode and
-    do not have GenericRedemptionCode. An empty value stays off the document.
+    Promotions use GenericRedemptionCode. Deals publish DefaultPromoCode.
+    Ads publish DealDefaultPromoCode, which is often set when the deal's
+    own code is blank. An empty value stays off the document.
     """
-    code = clean_text(record.get("GenericRedemptionCode"))
-    if code:
-        return code
-    return clean_text(record.get("DefaultPromoCode"))
+    for key in ("GenericRedemptionCode", "DefaultPromoCode", "DealDefaultPromoCode"):
+        code = clean_text(record.get(key))
+        if code:
+            return code
+    return ""
+
+
+def _record_expired(record: dict[str, Any], now: str) -> bool:
+    """True when the partner marked the offer expired or its end is past."""
+    moment = _parse_time(now) or datetime.now(timezone.utc)
+    state = clean_text(record.get("DealState") or record.get("State")).upper()
+    if state == "EXPIRED":
+        return True
+    for key in ("EndDate", "DealEndDate"):
+        parsed = _parse_time(record.get(key))
+        if parsed is not None and parsed < moment:
+            return True
+    return False
 
 
 def _normalize_offline(draft: dict[str, Any]) -> dict[str, Any]:
@@ -755,7 +789,21 @@ def map_coupon(
     kind: str,
     now: str,
 ) -> tuple[str, dict[str, Any]] | None:
-    if kind == "deal":
+    if kind == "ad":
+        # Coupon creatives, and any ad that actually carries a code.
+        # Banners and text links with no code are not coupons.
+        if _record_expired(record, now):
+            return None
+        ad_type = clean_text(record.get("Type")).upper()
+        if ad_type != "COUPON" and not _redemption_code(record):
+            return None
+        title = clean_text(record.get("Name") or record.get("DealName") or record.get("Description"))
+        identity = clean_text(record.get("Id"))
+        campaign_id = clean_text(record.get("CampaignId") or campaign.get("CampaignId"))
+        doc_id = f"impact_ad_{campaign_id}_{identity}".replace("/", "_")
+        expires = _promotion_end(record.get("DealEndDate") or record.get("EndDate"))
+        description = clean_text(record.get("Description") or record.get("DealDescription") or title)
+    elif kind == "deal":
         title = clean_text(record.get("Name") or record.get("PromotionTitle"))
         identity = clean_text(record.get("Id"))
         campaign_id = clean_text(record.get("CampaignId") or campaign.get("CampaignId"))
@@ -768,13 +816,14 @@ def map_coupon(
         doc_id = f"impact_promo_{identity}".replace("/", "_")
         expires = _promotion_end(record.get("PromotionEffectiveDates") or record.get("EndDate"))
         description = title
-    if not title or not identity or doc_id in {"impact_deal__", "impact_promo_"}:
+    if not title or not identity or doc_id in {"impact_deal__", "impact_promo_", "impact_ad_", "impact_ad__"}:
         return None
 
     store = clean_store_name(
-        clean_text(campaign.get("CampaignName") or record.get("AdvertiserName") or "Impact")
+        clean_text(campaign.get("CampaignName") or record.get("CampaignName") or record.get("AdvertiserName") or "Impact")
     )
-    tracking = clean_text(campaign.get("TrackingLink"))
+    # The ad's own tracking link attributes the click. Campaign link is the fallback.
+    tracking = clean_text(record.get("TrackingLink")) or clean_text(campaign.get("TrackingLink"))
     coupon: dict[str, Any] = {
         "id": doc_id,
         "title": title,
@@ -788,8 +837,13 @@ def map_coupon(
         "expires_at": expires or None,
         "source_url": tracking or None,
         "updated_at": now,
-        "campaignId": clean_text(campaign.get("CampaignId")),
+        "campaignId": clean_text(record.get("CampaignId") or campaign.get("CampaignId")),
     }
+    if kind == "ad":
+        # Keep the partner's currency. Do not turn a USD amount into EUR.
+        ad_currency = resolve_currency(record.get("DiscountCurrency"), record.get("Currency"))
+        if ad_currency:
+            coupon["currency"] = ad_currency
     code = _redemption_code(record)
     if code:
         coupon["code"] = code
@@ -1012,6 +1066,108 @@ def _catalog_rank(catalog: dict[str, Any], target: str) -> int:
     return 3
 
 
+def _catalog_item_count(catalog: dict[str, Any]) -> int | None:
+    for key in ("NumberOfItems", "ItemCount", "NumberOfProducts", "TotalItems"):
+        raw = catalog.get(key)
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            count = int(float(str(raw).strip()))
+        except (TypeError, ValueError):
+            continue
+        if count >= 0:
+            return count
+    return None
+
+
+def _feed_is_preferred(catalog: dict[str, Any], settings: ImpactSettings) -> bool:
+    """EUR, the target country, or an EU-wide area, from IMPACT_CATALOG_PRIORITY."""
+    tokens = settings.catalog_priority or ("EUR", "ES", "EU")
+    currency = resolve_currency(catalog.get("Currency"))
+    parsed = _service_areas(catalog)
+    for token in tokens:
+        if token == "EU" and parsed is not None and parsed.eu_wide:
+            return True
+        if len(token) == 3 and token.isalpha() and currency == token:
+            return True
+        if (
+            len(token) == 2
+            and token.isalpha()
+            and parsed is not None
+            and _areas_are_target_only(parsed, token.lower())
+        ):
+            return True
+    return False
+
+
+def _read_in_full(catalog: dict[str, Any], settings: ImpactSettings) -> bool:
+    """Small preferred catalogs are finished even when the run cap is spent.
+
+    The per-catalog cap still applies, so a huge feed cannot use this path.
+    """
+    count = _catalog_item_count(catalog)
+    if count is None or count <= 0 or count > max(1, settings.max_items_per_catalog):
+        return False
+    return _feed_is_preferred(catalog, settings)
+
+
+def _defer_small_broader(
+    catalog: dict[str, Any],
+    siblings: list[dict[str, Any]],
+    settings: ImpactSettings,
+) -> bool:
+    """Keep a Spain feed ahead of a smaller EU feed from the same campaign.
+
+    The first write wins on a shared item id, so the target-country catalog
+    has to run first. The small EU feed is still read in full afterwards.
+    """
+    if not _read_in_full(catalog, settings):
+        return False
+    target = settings.target_country
+    parsed = _service_areas(catalog)
+    if parsed is not None and _areas_are_target_only(parsed, target):
+        return False
+    for other in siblings:
+        if other is catalog:
+            continue
+        other_parsed = _service_areas(other)
+        if other_parsed is None or not _areas_are_target_only(other_parsed, target):
+            continue
+        if not _read_in_full(other, settings):
+            return True
+    return False
+
+
+def order_catalog_work(
+    entries: list[tuple[dict[str, Any], MarketDecision, dict[str, Any]]],
+    settings: ImpactSettings,
+) -> list[tuple[dict[str, Any], MarketDecision, dict[str, Any]]]:
+    """EUR/ES/EU catalogs before USD/global ones, small preferred catalogs first.
+
+    Order is stable. A price is never converted: USD catalogs are still
+    imported as USD, just after the Spain and EUR feeds.
+    """
+    by_campaign: dict[str, list[dict[str, Any]]] = {}
+    for campaign, _market, catalog in entries:
+        by_campaign.setdefault(clean_text(campaign.get("CampaignId")), []).append(catalog)
+
+    def key(entry: tuple[dict[str, Any], MarketDecision, dict[str, Any]]) -> tuple:
+        campaign, _market, catalog = entry
+        siblings = by_campaign.get(clean_text(campaign.get("CampaignId")), [])
+        preferred = _feed_is_preferred(catalog, settings)
+        small = _read_in_full(catalog, settings) and not _defer_small_broader(catalog, siblings, settings)
+        count = _catalog_item_count(catalog)
+        size = count if count is not None else 10**15
+        return (
+            0 if preferred else 1,
+            0 if small else 1,
+            _catalog_rank(catalog, settings.target_country),
+            size,
+        )
+
+    return sorted(entries, key=key)
+
+
 def _campaign_by_advertiser(campaigns: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     for campaign in campaigns:
@@ -1199,12 +1355,10 @@ def run_impact_import(
         seen_by_campaign: dict[str, set[str]] = {}
         complete_campaigns: set[str] = set()
         catalogs_capped = 0
+        planned: list[tuple[dict[str, Any], MarketDecision, dict[str, Any]]] = []
+        opened: list[str] = []
         for campaign, market in kept:
-            if capped:
-                break
             campaign_id = clean_text(campaign.get("CampaignId"))
-            campaign_seen = seen_by_campaign.setdefault(campaign_id, set())
-            campaign_complete = True
             try:
                 catalog_pages = client.iter_pages(
                     "/Catalogs",
@@ -1217,81 +1371,101 @@ def run_impact_import(
             except ImpactApiError:
                 catalog_errors += 1
                 logger.warning("Impact catalogs failed for one campaign")
-                seen_by_campaign.pop(campaign_id, None)
                 continue
-
+            seen_by_campaign[campaign_id] = set()
+            opened.append(campaign_id)
             for catalog in choose_catalogs(catalogs, market, settings):
-                if capped:
-                    break
-                counts["catalogs"] += 1
-                catalog_id = clean_text(catalog.get("Id"))
-                feed_updated = clean_text(catalog.get("DateLastUpdated")) or now
-                catalog_seen = 0
-                per_catalog = max(1, settings.max_items_per_catalog)
-                try:
-                    item_pages = client.iter_pages(f"/Catalogs/{quote(catalog_id, safe='')}/Items", "Items")
-                    for _page, _payload, items in item_pages:
-                        if seen >= settings.max_items:
-                            capped = True
-                            campaign_complete = False
-                            break
-                        if catalog_seen >= per_catalog:
-                            catalogs_capped += 1
-                            campaign_complete = False
-                            break
+                planned.append((campaign, market, catalog))
+
+        incomplete: set[str] = set()
+        for campaign, market, catalog in order_catalog_work(planned, settings):
+            campaign_id = clean_text(campaign.get("CampaignId"))
+            campaign_seen = seen_by_campaign[campaign_id]
+            full = _read_in_full(catalog, settings)
+            if capped and not full:
+                incomplete.add(campaign_id)
+                continue
+            counts["catalogs"] += 1
+            catalog_id = clean_text(catalog.get("Id"))
+            feed_updated = clean_text(catalog.get("DateLastUpdated")) or now
+            catalog_seen = 0
+            per_catalog = max(1, settings.max_items_per_catalog)
+            try:
+                item_pages = client.iter_pages(f"/Catalogs/{quote(catalog_id, safe='')}/Items", "Items")
+                for _page, _payload, items in item_pages:
+                    if not full and seen >= settings.max_items:
+                        capped = True
+                        incomplete.add(campaign_id)
+                        break
+                    if catalog_seen >= per_catalog:
+                        catalogs_capped += 1
+                        incomplete.add(campaign_id)
+                        break
+                    if full:
+                        room = per_catalog - catalog_seen
+                    else:
                         room = min(settings.max_items - seen, per_catalog - catalog_seen)
-                        chunk = items[:room]
-                        catalog_seen += len(chunk)
-                        if len(chunk) < len(items):
-                            catalogs_capped += 1
-                            campaign_complete = False
-                        seen += len(chunk)
-                        counts["itemsSeen"] = seen
-                        counts["pages"] += 1
-                        writer = _Writer(db, PRODUCTS) if (db is not None and not dry_run) else None
-                        for item in chunk:
-                            mapped = map_impact_item(
-                                item,
-                                market=market,
-                                catalog_id=catalog_id,
-                                now=now,
-                                run_id=run_id,
-                                feed_updated_at=feed_updated,
-                                catalog_currency=clean_text(catalog.get("Currency")),
-                            )
-                            if mapped is None:
-                                counts["skipped"] += 1
-                                if session is not None:
-                                    session.skipped += 1
-                                continue
-                            doc_id, product = mapped
-                            if doc_id in imported_ids:
-                                counts["skipped"] += 1
-                                if session is not None:
-                                    session.skipped += 1
-                                continue
-                            imported_ids.add(doc_id)
-                            campaign_seen.add(doc_id)
-                            _apply_governance(product, session)
-                            if sample is None:
-                                sample = _sample(doc_id, product)
-                            if writer is not None:
-                                writer.set(doc_id, product)
-                            counts["imported"] += 1
-                        if writer is not None:
-                            writer.flush()
-                        progress()
-                        if seen >= settings.max_items:
+                    if room <= 0:
+                        if not full:
                             capped = True
-                            campaign_complete = False
-                            break
-                        if len(chunk) < len(items):
-                            break
-                except ImpactApiError:
-                    catalog_errors += 1
-                    campaign_complete = False
-                    logger.warning("Impact items failed for one catalog")
-            if campaign_complete and not capped:
+                        catalogs_capped += 1
+                        incomplete.add(campaign_id)
+                        break
+                    chunk = items[:room]
+                    catalog_seen += len(chunk)
+                    if len(chunk) < len(items):
+                        catalogs_capped += 1
+                        incomplete.add(campaign_id)
+                    seen += len(chunk)
+                    counts["itemsSeen"] = seen
+                    counts["pages"] += 1
+                    writer = _Writer(db, PRODUCTS) if (db is not None and not dry_run) else None
+                    for item in chunk:
+                        mapped = map_impact_item(
+                            item,
+                            market=market,
+                            catalog_id=catalog_id,
+                            now=now,
+                            run_id=run_id,
+                            feed_updated_at=feed_updated,
+                            catalog_currency=clean_text(catalog.get("Currency")),
+                        )
+                        if mapped is None:
+                            counts["skipped"] += 1
+                            if session is not None:
+                                session.skipped += 1
+                            continue
+                        doc_id, product = mapped
+                        if doc_id in imported_ids:
+                            counts["skipped"] += 1
+                            if session is not None:
+                                session.skipped += 1
+                            continue
+                        imported_ids.add(doc_id)
+                        campaign_seen.add(doc_id)
+                        _apply_governance(product, session)
+                        if sample is None:
+                            sample = _sample(doc_id, product)
+                        if writer is not None:
+                            writer.set(doc_id, product)
+                        counts["imported"] += 1
+                    if writer is not None:
+                        writer.flush()
+                    progress()
+                    if not full and seen >= settings.max_items:
+                        capped = True
+                        incomplete.add(campaign_id)
+                        break
+                    if len(chunk) < len(items):
+                        break
+            except ImpactApiError:
+                catalog_errors += 1
+                incomplete.add(campaign_id)
+                logger.warning("Impact items failed for one catalog")
+            if seen >= settings.max_items:
+                capped = True
+        for campaign_id in opened:
+            if campaign_id not in incomplete:
                 complete_campaigns.add(campaign_id)
 
         counts["coupons"] = _import_coupons(
@@ -1345,6 +1519,17 @@ def _import_coupons(
     by_id = {clean_text(campaign.get("CampaignId")): campaign for campaign in campaigns}
     written = 0
     writer = _Writer(db, COUPONS) if (db is not None and not dry_run) else None
+    # One coupon per deal and per code. Ads fill a blank deal code instead of
+    # creating a second document.
+    deal_index: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    code_index: dict[tuple[str, str], str] = {}
+
+    def _remember(campaign_id: str, coupon: dict[str, Any], *, deal_id: str = "") -> None:
+        code = clean_text(coupon.get("code")).upper()
+        if code:
+            code_index.setdefault((campaign_id, code), coupon["id"])
+        if deal_id:
+            deal_index[(campaign_id, deal_id)] = (coupon["id"], coupon)
 
     try:
         promo_pages = client.iter_pages("/Promotions", "Promotions")
@@ -1360,6 +1545,7 @@ def _import_coupons(
                 if writer is not None:
                     writer.set(doc_id, coupon)
                 written += 1
+                _remember(clean_text(coupon.get("campaignId")), coupon)
     except ImpactApiError:
         logger.warning("Impact promotions failed")
 
@@ -1381,8 +1567,51 @@ def _import_coupons(
                     if writer is not None:
                         writer.set(doc_id, coupon)
                     written += 1
+                    _remember(campaign_id, coupon, deal_id=clean_text(deal.get("Id")))
         except ImpactApiError:
             logger.warning("Impact deals failed for one campaign")
+
+    # /Campaigns/{id}/Ads returns 403. The account-level list is paged.
+    try:
+        ad_pages = client.iter_pages("/Ads", "Ads")
+        for _page, _payload, ads in ad_pages:
+            for ad in ads:
+                campaign_id = clean_text(ad.get("CampaignId"))
+                campaign = by_id.get(campaign_id)
+                if campaign is None:
+                    continue
+                mapped = map_coupon(ad, campaign=campaign, kind="ad", now=now)
+                if mapped is None:
+                    continue
+                doc_id, coupon = mapped
+                deal_id = clean_text(ad.get("DealId"))
+                code = clean_text(coupon.get("code")).upper()
+                if deal_id and (campaign_id, deal_id) in deal_index:
+                    existing_id, existing = deal_index[(campaign_id, deal_id)]
+                    changed = False
+                    if code and not clean_text(existing.get("code")):
+                        existing["code"] = coupon["code"]
+                        changed = True
+                        code_index.setdefault((campaign_id, code), existing_id)
+                    tracking = clean_text(ad.get("TrackingLink"))
+                    if tracking:
+                        existing["source_url"] = tracking
+                        changed = True
+                    label = clean_text(coupon.get("discount_label"))
+                    if label and not clean_text(existing.get("discount_label")):
+                        existing["discount_label"] = label
+                        changed = True
+                    if changed and writer is not None:
+                        writer.set(existing_id, existing)
+                    continue
+                if code and (campaign_id, code) in code_index:
+                    continue
+                if writer is not None:
+                    writer.set(doc_id, coupon)
+                written += 1
+                _remember(campaign_id, coupon, deal_id=deal_id)
+    except ImpactApiError:
+        logger.warning("Impact ads failed")
 
     if writer is not None:
         writer.flush()

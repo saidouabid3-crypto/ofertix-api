@@ -21,6 +21,7 @@ from importers.impact_api import (
     main,
     map_coupon,
     map_impact_item,
+    order_catalog_work,
     run_impact_import,
 )
 from services.home_feed_service import _usable
@@ -35,6 +36,7 @@ class _Store:
     def __init__(self) -> None:
         self.docs: dict[tuple[str, ...], dict] = {}
         self.commits = 0
+        self.cursors: list = []
 
     def collection(self, name: str) -> "_Col":
         return _Col(self, (name,))
@@ -72,7 +74,18 @@ class _Query:
         return _Query(self.store, self.path, size, self.after)
 
     def start_after(self, cursor) -> "_Query":
-        after = getattr(cursor, "id", cursor)
+        # Firestore rejects a DocumentReference here ("has no len()").
+        # A snapshot or {"__name__": ref} is valid.
+        self.store.cursors.append(cursor)
+        if isinstance(cursor, dict):
+            named = cursor.get("__name__")
+            if not hasattr(named, "id"):
+                raise TypeError("start_after name cursor needs a document reference")
+            after = named.id
+        elif hasattr(cursor, "to_dict") and hasattr(cursor, "id"):
+            after = cursor.id
+        else:
+            raise TypeError("object of type 'DocumentReference' has no len()")
         return _Query(self.store, self.path, self.row_limit, str(after))
 
     def stream(self) -> list["_Snap"]:
@@ -227,6 +240,7 @@ class _Api:
         items: dict[str, list[dict]],
         promotions: list[dict] | None = None,
         deals: dict[str, list[dict]] | None = None,
+        ads: list[dict] | None = None,
         fail_campaigns: int = 0,
     ) -> None:
         self.campaigns = campaigns
@@ -234,6 +248,7 @@ class _Api:
         self.items = items
         self.promotions = promotions or []
         self.deals = deals or {}
+        self.ads = ads or []
         self.fail_campaigns = fail_campaigns
         self.calls: list[tuple[str, dict[str, str]]] = []
         self.failures = 0
@@ -263,6 +278,11 @@ class _Api:
             assert params.get("State") == "ACTIVE"
             campaign_id = path.split("/")[2]
             return httpx.Response(200, json=_paged("Deals", self.deals.get(campaign_id, []), page, size))
+        if path == "/Ads":
+            return httpx.Response(200, json=_paged("Ads", self.ads, page, size))
+        if path.endswith("/Ads"):
+            # Campaign-scoped ads are forbidden on this account.
+            return httpx.Response(403, json={"message": "forbidden"})
         return httpx.Response(404, json={"message": "not found"})
 
     def transport(self) -> httpx.MockTransport:
@@ -1089,3 +1109,261 @@ def test_coupon_code_stays_off_the_document_when_the_partner_sent_none():
     assert mapped[1]["source_url"] == "https://track.example/es"
     assert mapped[1]["status"] == "active"
     assert mapped[1]["source"] == "impact"
+
+
+def test_coupon_ads_fill_blank_deal_codes_and_skip_the_rest():
+    now_settings = _settings(page_size=1)
+    api = _Api(
+        campaigns=[
+            {
+                "CampaignId": "12108",
+                "CampaignName": "DHgate",
+                "AdvertiserId": "dh",
+                "ShippingRegions": ["SPAIN"],
+                "TrackingLink": "https://track.example/dh",
+            },
+            {
+                "CampaignId": "77",
+                "CampaignName": "FLEXTAIL",
+                "AdvertiserId": "fx",
+                "ShippingRegions": ["SPAIN"],
+                "TrackingLink": "https://track.example/fx",
+            },
+        ],
+        catalogs=[
+            {"Id": "dh", "CampaignId": "12108", "Currency": "USD"},
+            {"Id": "fx", "CampaignId": "77", "Currency": "EUR"},
+        ],
+        items={
+            "dh": [_item(1, CampaignId="12108", CatalogId="dh", CatalogItemId="DH-1", Currency="USD", CurrencyCode="USD")],
+            "fx": [_item(2, CampaignId="77", CatalogId="fx", CatalogItemId="FX-1")],
+        },
+        deals={
+            "12108": [
+                {
+                    "Id": "deal-dh",
+                    "CampaignId": "12108",
+                    "Name": "DHgate spring",
+                    "Description": "Seasonal code",
+                    "DefaultPromoCode": "",
+                    "EndDate": "2026-12-31T00:00:00Z",
+                    "State": "ACTIVE",
+                }
+            ]
+        },
+        ads=[
+            {
+                "Id": "ad-dh",
+                "Name": "DHgate coupon",
+                "Description": "Use the code at checkout",
+                "CampaignId": "12108",
+                "Type": "COUPON",
+                "TrackingLink": "https://track.example/dh-ad",
+                "DealId": "deal-dh",
+                "DealName": "DHgate spring",
+                "DealState": "ACTIVE",
+                "DealDefaultPromoCode": "DHBF100",
+                "DealEndDate": "2026-12-31T00:00:00Z",
+            },
+            {
+                "Id": "ad-dh-dup",
+                "Name": "Same DHgate code again",
+                "CampaignId": "12108",
+                "Type": "TEXT_LINK",
+                "TrackingLink": "https://track.example/dh-dup",
+                "DealDefaultPromoCode": "DHBF100",
+            },
+            {
+                "Id": "ad-fx",
+                "Name": "FLEXTAIL shipping",
+                "CampaignId": "77",
+                "Type": "TEXT_LINK",
+                "TrackingLink": "https://track.example/fx-ad",
+                "DealDefaultPromoCode": "NEW10",
+                "DiscountType": "FIXED",
+                "DiscountAmount": "10",
+                "DiscountCurrency": "USD",
+                "DealState": "ACTIVE",
+                "DealEndDate": "2026-12-31T00:00:00Z",
+            },
+            {
+                "Id": "ad-blank",
+                "Name": "Banner with no code",
+                "CampaignId": "77",
+                "Type": "BANNER",
+                "TrackingLink": "https://track.example/banner",
+            },
+            {
+                "Id": "ad-nocode-coupon",
+                "Name": "Coupon creative without a number",
+                "CampaignId": "77",
+                "Type": "COUPON",
+                "TrackingLink": "https://track.example/plain",
+                "DealState": "ACTIVE",
+            },
+            {
+                "Id": "ad-old",
+                "Name": "Expired FLEXTAIL",
+                "CampaignId": "77",
+                "Type": "COUPON",
+                "TrackingLink": "https://track.example/old",
+                "DealDefaultPromoCode": "OLD10",
+                "DealState": "EXPIRED",
+                "EndDate": "2020-01-01T00:00:00Z",
+            },
+            {
+                "Id": "ad-other",
+                "Name": "Not our campaign",
+                "CampaignId": "999",
+                "Type": "COUPON",
+                "DealDefaultPromoCode": "NOPE",
+                "TrackingLink": "https://track.example/nope",
+            },
+        ],
+    )
+    store = _Store()
+    result = _run(api, store, settings=now_settings)
+    coupons = _coupons(store)
+
+    deal = coupons["impact_deal_12108_deal-dh"]
+    assert deal["code"] == "DHBF100"
+    assert deal["source_url"] == "https://track.example/dh-ad"
+    assert deal["discount_label"] == ""
+    assert "impact_ad_12108_ad-dh" not in coupons
+    assert "impact_ad_12108_ad-dh-dup" not in coupons
+
+    flextail = coupons["impact_ad_77_ad-fx"]
+    assert flextail["code"] == "NEW10"
+    assert flextail["discount_label"] == "10 USD"
+    assert flextail["currency"] == "USD"
+    assert flextail["source_url"] == "https://track.example/fx-ad"
+
+    plain = coupons["impact_ad_77_ad-nocode-coupon"]
+    assert "code" not in plain
+    assert plain["discount_label"] == ""
+    assert plain["source_url"] == "https://track.example/plain"
+
+    assert "impact_ad_77_ad-blank" not in coupons
+    assert "impact_ad_77_ad-old" not in coupons
+    assert "impact_ad_999_ad-other" not in coupons
+    assert result["counts"]["coupons"] >= 3
+    assert not any(path.endswith("/Ads") and path != "/Ads" for path, _params in api.calls)
+    assert [params["Page"] for path, params in api.calls if path == "/Ads"] == ["1", "2", "3", "4", "5", "6", "7"]
+
+    usd = _products(store)["impact_12108_DH-1"]
+    assert usd["currency"] == "USD"
+    assert usd["newPrice"] == 79.99
+
+
+def test_small_eur_catalogs_are_read_before_usd_and_in_full():
+    revel = [
+        _item(i, CampaignId="30003", CatalogId="revel", CatalogItemId=f"RV-{i}", Currency="EUR", CurrencyCode="EUR")
+        for i in range(3)
+    ]
+    box = [
+        _item(i, CampaignId="11720", CatalogId="box", CatalogItemId=f"BB-{i}", Name=f"Bat house {i}")
+        for i in range(2)
+    ]
+    large = [
+        _item(i, CampaignId="2", CatalogId="es-large", CatalogItemId=f"ES-{i}")
+        for i in range(15)
+    ]
+    dh = [
+        _item(
+            i,
+            CampaignId="12108",
+            CatalogId="dh",
+            CatalogItemId=f"DH-{i}",
+            Currency="USD",
+            CurrencyCode="USD",
+            CurrentPrice="12.00",
+        )
+        for i in range(20)
+    ]
+    api = _Api(
+        campaigns=[
+            {"CampaignId": "12108", "CampaignName": "DHgate", "ShippingRegions": ["WORLDWIDE"], "AdvertiserId": "dh"},
+            {"CampaignId": "2", "CampaignName": "Spain Shop", "ShippingRegions": ["SPAIN"], "AdvertiserId": "es"},
+            {"CampaignId": "30003", "CampaignName": "REVEL", "ShippingRegions": ["SPAIN"], "AdvertiserId": "rv"},
+            {"CampaignId": "11720", "CampaignName": "Big Bat Box", "ShippingRegions": ["SPAIN"], "AdvertiserId": "bb"},
+        ],
+        catalogs=[
+            {"Id": "dh", "CampaignId": "12108", "Currency": "USD", "NumberOfItems": "1340000"},
+            {"Id": "es-large", "CampaignId": "2", "Currency": "EUR", "ServiceAreas": ["SPAIN"]},
+            {"Id": "revel", "CampaignId": "30003", "Currency": "EUR", "ServiceAreas": ["SPAIN"], "NumberOfItems": "49"},
+            {"Id": "box", "CampaignId": "11720", "Currency": "EUR", "ServiceAreas": "SPAIN", "NumberOfItems": 42},
+        ],
+        items={"dh": dh, "es-large": large, "revel": revel, "box": box},
+    )
+    store = _Store()
+    result = _run(api, store, settings=_settings(max_items=10, max_items_per_catalog=4, page_size=10))
+    products = _products(store)
+    assert sum(1 for key in products if key.startswith("impact_30003_")) == 3
+    assert sum(1 for key in products if key.startswith("impact_11720_")) == 2
+    assert sum(1 for key in products if key.startswith("impact_2_")) == 4
+    assert sum(1 for key in products if key.startswith("impact_12108_")) == 1
+    assert products["impact_12108_DH-0"]["currency"] == "USD"
+    assert products["impact_12108_DH-0"]["newPrice"] == 12.0
+    assert products["impact_30003_RV-0"]["currency"] == "EUR"
+    item_paths = [path for path, _params in api.calls if path.endswith("/Items")]
+    assert item_paths[:2] == ["/Catalogs/box/Items", "/Catalogs/revel/Items"]
+    assert item_paths.index("/Catalogs/dh/Items") > item_paths.index("/Catalogs/revel/Items")
+    assert result["counts"]["catalogsCapped"] >= 1
+
+
+def test_small_eu_catalog_is_finished_after_the_run_cap():
+    shared = "SHARED-1"
+    api = _Api(
+        campaigns=[
+            {
+                "CampaignId": "30003",
+                "CampaignName": "REVEL",
+                "ShippingRegions": ["SPAIN"],
+                "AdvertiserId": "rv",
+                "TrackingLink": "https://track.example/revel",
+            }
+        ],
+        catalogs=[
+            {"Id": "es-big", "CampaignId": "30003", "Currency": "EUR", "ServiceAreas": ["SPAIN"]},
+            {
+                "Id": "eu-small",
+                "CampaignId": "30003",
+                "Currency": "EUR",
+                "ServiceAreas": "EUROPE",
+                "NumberOfItems": 3,
+            },
+        ],
+        items={
+            "es-big": [
+                _item(1, CampaignId="30003", CatalogId="es-big", CatalogItemId=shared, CurrentPrice="19.00", Name="Spain car"),
+                _item(2, CampaignId="30003", CatalogId="es-big", CatalogItemId="ES-ONLY", CurrentPrice="30.00"),
+            ],
+            "eu-small": [
+                _item(3, CampaignId="30003", CatalogId="eu-small", CatalogItemId=shared, CurrentPrice="99.00", Name="EU car"),
+                _item(4, CampaignId="30003", CatalogId="eu-small", CatalogItemId="EU-2", CurrentPrice="40.00"),
+                _item(5, CampaignId="30003", CatalogId="eu-small", CatalogItemId="EU-3", CurrentPrice="41.00"),
+            ],
+        },
+    )
+    store = _Store()
+    result = _run(api, store, settings=_settings(max_items=2, max_items_per_catalog=200, page_size=10))
+    products = _products(store)
+    assert products[f"impact_30003_{shared}"]["newPrice"] == 19.0
+    assert products[f"impact_30003_{shared}"]["catalogId"] == "es-big"
+    assert products[f"impact_30003_{shared}"]["currency"] == "EUR"
+    assert "impact_30003_EU-2" in products
+    assert "impact_30003_EU-3" in products
+    assert result["capped"] is True
+
+
+def test_catalog_priority_env_can_put_usd_first():
+    usd = {"Id": "usd", "Currency": "USD", "ServiceAreas": "WORLDWIDE", "NumberOfItems": 1000}
+    eur = {"Id": "eur", "Currency": "EUR", "ServiceAreas": ["SPAIN"], "NumberOfItems": 10}
+    entries = [
+        ({"CampaignId": "1"}, _spain_market(), usd),
+        ({"CampaignId": "2"}, _spain_market(), eur),
+    ]
+    default_order = [row[2]["Id"] for row in order_catalog_work(entries, _settings())]
+    assert default_order == ["eur", "usd"]
+    usd_first = [row[2]["Id"] for row in order_catalog_work(entries, _settings(catalog_priority=("USD",)))]
+    assert usd_first == ["usd", "eur"]

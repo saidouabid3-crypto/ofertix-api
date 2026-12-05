@@ -242,8 +242,6 @@ async def search_products(payload: ProductSearchRequest):
     wanted_category = (payload.category or "").strip().lower()
     wanted_store = (payload.store or "").strip().lower()
     limit = max(1, min(payload.limit, 40))  # read governor: cap display limit
-    scan_cap = min(max(int(os.getenv("CATALOG_SCAN_LIMIT", "2000") or 2000), 300), 5000)
-    read_limit = min(max(limit * 6, 120), scan_cap)
     sort_mode = payload.sort if payload.sort in (
         "smart", "discount_desc", "price_asc", "price_desc", "newest", "trusted"
     ) else "smart"
@@ -263,9 +261,11 @@ async def search_products(payload: ProductSearchRequest):
     )
 
     async def _load() -> dict:
+        # Rank every product in the cached snapshot. A scan window here
+        # stopped on DHgate ids and never reached later stores such as REVEL.
         config, raw_docs = await asyncio.gather(
             asyncio.to_thread(load_catalog_config),
-            asyncio.to_thread(_stream_products, read_limit),
+            asyncio.to_thread(_stream_products, 0),
         )
 
         # Build public candidate pool (same eligibility as /products)

@@ -698,3 +698,108 @@ def test_search_route_empty_query_returns_all(monkeypatch):
     )
     assert result["count"] == 1
     assert result["products"][0]["status"] == "active"
+
+
+def test_coche_search_interleaves_revel_past_dhgate_toys():
+    toys = [
+        _product(
+            id=f"dh{i}",
+            name=f"coche de juguete {i}",
+            category="toys",
+            store="DHgate",
+            public_rank=99,
+            quality=90,
+            discount=80,
+            is_hot=True,
+        )
+        for i in range(40)
+    ]
+    revel = _product(
+        id="c3",
+        name="CITROEN C3 AIRCROSS",
+        category="automotive",
+        store="REVEL",
+        public_rank=10,
+        quality=40,
+        discount=0,
+    )
+    ranked = rank_search_results(toys + [revel], query="coche", limit=30)["ranked_products"]
+    # Title matches would otherwise fill all 30 slots with DHgate.
+    assert ranked[0]["store"] == "DHgate"
+    assert any(item["id"] == "c3" for item in ranked)
+    assert {item["store"] for item in ranked[:4]} >= {"DHgate", "REVEL"}
+
+
+def test_search_route_ranks_the_whole_snapshot(monkeypatch):
+    """REVEL sits after a window larger than the old scan cap and still appears."""
+    rows = [
+        {
+            "id": f"dh{i}",
+            "name": f"coche de juguete {i}",
+            "category": "toys",
+            "categoryGroup": "toys",
+            "store": "DHgate",
+            "status": "active",
+            "visibleToUsers": True,
+            "newPrice": 10,
+            "currency": "USD",
+            "discount": 80,
+            "trustStatus": "trusted",
+            "qualityScore": 90,
+            "affiliateUrl": "https://aff.example/dh",
+            "images": ["https://img.example/a.jpg", "https://img.example/b.jpg"],
+        }
+        for i in range(400)
+    ]
+    rows.append(
+        {
+            "id": "revel-c3",
+            "name": "CITROEN C3 AIRCROSS",
+            "category": "automotive",
+            "categoryGroup": "automotive",
+            "store": "REVEL",
+            "status": "active",
+            "visibleToUsers": True,
+            "newPrice": 299,
+            "currency": "EUR",
+            "discount": 0,
+            "trustStatus": "ok",
+            "qualityScore": 40,
+            "affiliateUrl": "https://aff.example/revel",
+            "images": ["https://img.example/c.jpg", "https://img.example/d.jpg"],
+        }
+    )
+    seen = {}
+
+    def _stream(limit):
+        seen["limit"] = limit
+        return [dict(row) for row in rows]
+
+    monkeypatch.setattr(product_routes, "db", object())
+    monkeypatch.setattr(product_routes, "_stream_products", _stream)
+    monkeypatch.setattr(product_routes, "prepare_public_product", lambda raw, _market: dict(raw))
+    monkeypatch.setattr(product_routes, "is_usable_public_product", lambda _item, _market: True)
+    monkeypatch.setattr(
+        product_routes,
+        "evaluate_public_product",
+        lambda item, _config: {
+            "visible": True,
+            "rankScore": 99 if item.get("store") == "DHgate" else 10,
+        },
+    )
+    monkeypatch.setattr(
+        product_routes,
+        "load_catalog_config",
+        lambda: {"publicFilteringEnabled": False, "smartRankingEnabled": True},
+    )
+
+    result = asyncio.run(
+        product_routes.search_products(
+            product_routes.ProductSearchRequest(query="coche", country="es", limit=30)
+        )
+    )
+    ids = [item["id"] for item in result["products"]]
+    assert seen["limit"] == 0
+    assert "revel-c3" in ids
+    assert result["products"][0]["store"] == "DHgate"
+    assert len(ids) == 30

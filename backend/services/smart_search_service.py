@@ -759,6 +759,12 @@ def rank_search_results(
     # Re-sort after filtering (sort_mode may override smart order)
     if sort_mode != 'smart':
         filtered = sort_results(filtered, sort_mode)
+    elif tokens and not str(store or '').strip():
+        # One store must not fill the page. The best match still leads;
+        # the next stores' matches follow it so a later catalog is visible.
+        from services.catalog_snapshot import interleave_by_store
+
+        filtered = interleave_by_store(filtered)
 
     # Paginate
     result_page = filtered[:limit]
