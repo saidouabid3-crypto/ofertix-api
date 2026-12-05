@@ -477,7 +477,7 @@ def test_reel_base_feed_works_without_social_state(monkeypatch):
         id = 'reel-base-1'
         def to_dict(self):
             return {'id': 'reel-base-1', 'status': 'approved', 'creator_id': 'creator-1',
-                    'title': 'Test', 'current_price': 10, 'currency': 'EUR', 'store': 'TestStore',
+                    'title': 'Auriculares Sony', 'current_price': 10, 'currency': 'EUR', 'store': 'TestStore',
                     'views': 0, 'likes': 0, 'clicks': 0, 'comments': 0, 'saves': 0, 'reports': 0,
                     'hot_votes': 0, 'cold_votes': 0, 'hot_score': 50, 'temperature': 50,
                     'deal_score': 50, 'discount_percent': 0, 'status': 'approved', 'provider': 'cloudinary',

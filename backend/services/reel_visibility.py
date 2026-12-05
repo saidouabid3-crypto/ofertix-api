@@ -11,6 +11,12 @@ from typing import Any
 
 _MASH = re.compile(r"^[bcdfghjklmnpqrstvwxyz]{3,12}$", re.IGNORECASE)
 _TEST_STORES = {"mediam", "test", "demo", "asdf", "xxx", "oferix"}
+# A reel titled only with the app's own name or a test word is a test upload,
+# not an offer (for example 'ofertix' / 'ofertas empleo en Madrid').
+_PLACEHOLDER_TITLES = {
+    "ofertix", "opertix", "oferix", "alvenook", "test", "testing", "prueba",
+    "pruebas", "demo", "asdf", "qwerty", "hola", "hello",
+}
 
 
 def _letters(value: Any) -> str:
@@ -27,6 +33,8 @@ def is_obvious_test_reel(reel: dict[str, Any]) -> bool:
     if _MASH.fullmatch(title_letters) and (
         not description_letters or _MASH.fullmatch(description_letters) or len(description_letters) <= 4
     ):
+        return True
+    if title_letters.lower() in _PLACEHOLDER_TITLES:
         return True
     if store in _TEST_STORES and len(title_letters) <= 8 and _MASH.fullmatch(title_letters):
         return True

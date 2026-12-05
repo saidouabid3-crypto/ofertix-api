@@ -106,15 +106,26 @@ class _LocalRepository:
         country_code = (country or "").strip().lower() or None
         collection = self._collection("local_stores")
         if collection is not None:
+            from services.ttl_cache import cached, owner_id
+
+            key = f"local_stores:{owner_id(collection)}:{country_code}:{city}:{featured}:{limit}"
+            return cached(key, lambda: self._load_stores(collection, country_code, city, featured, limit))
+        values = [s for s in self._stores.values() if s.get("active", True)]
+        return self._filter_places(values, country_code, city, featured)[:limit]
+
+    def _load_stores(self, collection, country_code, city, featured, limit):
+        from services.ttl_cache import is_quota_error
+
+        if True:
             try:
                 return self._query_stores(collection, country_code, city, featured, limit)
-            except Exception:
+            except Exception as exc:
+                if is_quota_error(exc):
+                    raise
                 logger.warning("local store query failed; filtering a smaller scan", exc_info=True)
                 docs = collection.where("active", "==", True).limit(max(limit, 200)).stream()
                 items = [self._with_id(doc.id, doc.to_dict()) for doc in docs]
                 return self._filter_places(items, country_code, city, featured)[:limit]
-        values = [s for s in self._stores.values() if s.get("active", True)]
-        return self._filter_places(values, country_code, city, featured)[:limit]
 
     def _query_stores(self, collection, country_code, city, featured, limit):
         query = collection.where("active", "==", True)

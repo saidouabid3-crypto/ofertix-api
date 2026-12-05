@@ -145,8 +145,10 @@ class SmartReelRepository:
 
     def list_feed(self, limit: int = 10, cursor: Optional[str] = None, viewer_id: Optional[str] = None) -> tuple[list[dict], Optional[str], bool]:
         limit = max(1, min(limit, 20))
+        from services.ttl_cache import cached, owner_id
+
         query = self.collection.where('status', '==', 'approved').limit(120)
-        docs = list(query.stream())
+        docs = cached(f'reels_approved:{owner_id(self.collection)}', lambda: list(query.stream()))
         items = []
         for doc in docs:
             data = doc.to_dict() or {}

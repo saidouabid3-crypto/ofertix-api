@@ -4,7 +4,12 @@ import re
 import unicodedata
 from typing import Any
 
-"""Canonical Ofertix Elite taxonomy — exactly 18 categories."""
+"""Canonical Alvenook category keys (one set, English, lowercase).
+
+Every stored product `category`/`categoryGroup` is one of ELITE_CATEGORIES.
+Spanish/French/legacy words (coches, casa y jardín, regalos, moda, ...) are
+aliases only: use normalize_category_key() for filters and imports.
+"""
 
 ELITE_CATEGORIES: tuple[str, ...] = (
     "fashion",
@@ -24,6 +29,7 @@ ELITE_CATEGORIES: tuple[str, ...] = (
     "pets",
     "automotive",
     "jewelry",
+    "gifts",
     "general",
 )
 
@@ -90,13 +96,24 @@ _LEGACY_TO_ELITE: dict[str, str] = {
     "pets": "pets",
     "mascotas": "pets",
     "general": "general",
+    "coche": "automotive",
+    "coches": "automotive",
+    "vehiculos": "automotive",
+    "casa y jardin": "home",
+    "jardin": "home",
+    "garden": "home",
+    "regalos": "gifts",
+    "regalo": "gifts",
+    "gift": "gifts",
+    "gifts": "gifts",
+    "gift card": "gifts",
 }
 
-# App-facing labels. The home screen matches these by substring
-# ("coche" inside "coches", "casa" inside "casa y jardín").
-CATEGORY_COCHES = "coches"
-CATEGORY_CASA = "casa y jardín"
-CATEGORY_REGALOS = "regalos"
+# Canonical keys for the special rules below. The app matches these through
+# its alias lists (cars -> automotive, home -> home, gifts -> gifts).
+CATEGORY_COCHES = "automotive"
+CATEGORY_CASA = "home"
+CATEGORY_REGALOS = "gifts"
 
 _SOURCE_FIELDS = (
     "categoryPath",
@@ -264,3 +281,16 @@ def classify_elite_category(item: dict[str, Any]) -> tuple[str, float, str]:
         if description:
             best = _keyword_match(f"{labeled} {description}")
     return best
+
+
+def normalize_category_key(value: str | None) -> str:
+    """Map any alias or label to the canonical key ('' when empty)."""
+    if not value or not str(value).strip():
+        return ""
+    key = _slug(str(value))
+    if key in ELITE_CATEGORIES:
+        return key
+    if key in _LEGACY_TO_ELITE:
+        return _LEGACY_TO_ELITE[key]
+    mapped = map_to_elite_category(key)
+    return mapped if mapped != "general" else key

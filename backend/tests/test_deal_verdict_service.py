@@ -195,8 +195,23 @@ def test_route_returns_verdict_for_public_product(monkeypatch):
     result = asyncio.run(
         product_routes.get_product_deal_verdict("deal-1", country="es")
     )
-    assert result["verdict"] in {"buy_now", "check_store", "wait", "avoid"}
+    # No price history: the route must not issue a verdict or praise trust.
+    assert result["verdict"] is None
+    assert result["label"] is None
+    assert result["verdictNote"]
+    assert all(r.get("type") != "positive" for r in result["reasons"])
     assert 0 <= result["confidence"] <= 100
+
+
+def test_route_keeps_verdict_with_real_price_history(monkeypatch):
+    async def fake_loader(product_id, market):
+        item = _product()
+        item["priceHistory"] = [{"price": 120}, {"price": 99}]
+        return item
+
+    monkeypatch.setattr(product_routes, "_load_public_product", fake_loader)
+    result = asyncio.run(product_routes.get_product_deal_verdict("deal-1", country="es"))
+    assert result["verdict"] in {"buy_now", "check_store", "wait", "avoid"}
 
 
 def test_route_does_not_leak_hidden_product_details(monkeypatch):

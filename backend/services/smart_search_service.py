@@ -125,8 +125,9 @@ SYNONYM_GROUPS: dict[str, frozenset[str]] = {
         'اطفال', 'لعب',
     }),
     'automotive': frozenset({
-        'car', 'coche', 'auto', 'vehiculo', 'vehicle', 'moto', 'motorcycle',
-        'automovil', 'motor', 'tires', 'neumaticos', 'frenos', 'brakes',
+        'car', 'cars', 'coche', 'coches', 'carro', 'automotive', 'automocion',
+        'vehiculo', 'vehiculos', 'vehicle', 'moto', 'motorcycle',
+        'automovil', 'tires', 'neumaticos', 'frenos', 'brakes',
         # french
         'voiture', 'automobile',
         # arabic
@@ -322,9 +323,11 @@ def compute_match_score(
         intent_cat = str(intent.get('category') or '')
         intent_terms = SYNONYM_GROUPS.get(intent_cat, frozenset())
         if intent_cat and (qt == intent_cat or qt in intent_terms):
+            # Title or the product's own category: strong. A loose mention
+            # in the description only counts as a weak match below.
             if (
                 _contains_intent_term(item_name_text, intent_cat)
-                or _contains_intent_term(item_text_full, intent_cat)
+                or _contains_intent_term(_normalized_fields(item, _CATEGORY_FIELDS), intent_cat)
             ):
                 score += 30
                 matched_tokens += 1
@@ -337,8 +340,9 @@ def compute_match_score(
             matched_tokens += 1
             continue
 
-        # +10 description match
-        if qt in item_text_full:
+        # +10 whole-word description match (no substrings: 'coche' must not
+        # match 'sacoche')
+        if qt in item_text_full.split():
             score += 10
             matched_tokens += 1
             continue
@@ -521,6 +525,14 @@ def compute_smart_rank(item: dict[str, Any], match_score: float) -> float:
 
 # ─── Filters ─────────────────────────────────────────────────────────────────
 
+def category_matches(wanted: str, item_category: str) -> bool:
+    """Compare on canonical keys so 'coches' finds 'automotive' and back."""
+    from core.elite_categories import normalize_category_key
+
+    want = normalize_category_key(wanted)
+    return bool(want) and want == normalize_category_key(item_category)
+
+
 def apply_filters(
     items: list[dict[str, Any]],
     *,
@@ -539,7 +551,7 @@ def apply_filters(
     for item in items:
         if cat_lc:
             item_cat = str(item.get('categoryGroup') or item.get('category') or '').lower()
-            if cat_lc not in item_cat:
+            if cat_lc not in item_cat and not category_matches(cat_lc, item_cat):
                 continue
         if store_lc:
             item_store = str(item.get('store') or item.get('source') or '').lower()

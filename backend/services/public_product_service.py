@@ -32,6 +32,25 @@ _PRIVATE_PUBLIC_PRODUCT_FIELDS = {
 }
 
 
+_IMAGE_FIELDS = ("image", "mainImage", "imageUrl", "image_url", "thumbnail")
+
+
+def _https(value: Any) -> Any:
+    if isinstance(value, str) and value.lower().startswith("http://"):
+        return "https://" + value[7:]
+    return value
+
+
+def secure_image_fields(item: dict[str, Any]) -> dict[str, Any]:
+    """Serve images over https; Android blocks cleartext http by default."""
+    for key in _IMAGE_FIELDS:
+        if key in item:
+            item[key] = _https(item[key])
+    if isinstance(item.get("images"), list):
+        item["images"] = [_https(url) for url in item["images"]]
+    return item
+
+
 def prepare_public_product(raw: dict[str, Any], market: str) -> dict[str, Any]:
     """Normalize display fields without overwriting stored catalog decisions."""
     source = dict(raw)
@@ -42,7 +61,7 @@ def prepare_public_product(raw: dict[str, Any], market: str) -> dict[str, Any]:
     for key in _PRESERVED_CATALOG_FIELDS:
         if key in source:
             item[key] = source[key]
-    return item
+    return secure_image_fields(item)
 
 
 def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | None:

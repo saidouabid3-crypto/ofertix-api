@@ -77,27 +77,20 @@ def _take_pool(items: list[dict[str, Any]], used: set[str], limit: int) -> list[
 
 def build_home_feed(country: str = 'es', limit: int = 40) -> dict[str, Any]:
     market = normalize_market(country)
-    read_limit = max(240, min(800, limit * 10))
-    # FieldFilter on visibleToUsers may raise FailedPrecondition if the index
-    # is missing; fall back to a full-collection scan.  All other errors
-    # (quota, auth) propagate for an honest 5xx.
-    try:
-        docs = list(
-            db.collection('products')
-            .where('visibleToUsers', '==', True)
-            .limit(read_limit)
-            .stream()
-        )
-    except FailedPrecondition:
-        docs = list(db.collection('products').limit(read_limit).stream())
+    # One shared cached snapshot of every visible product (see
+    # services.catalog_snapshot): covers all campaigns and costs no extra
+    # Firestore reads within the cache TTL.
+    from services.catalog_snapshot import visible_products
+
+    docs = visible_products(db)
 
     products: list[dict[str, Any]] = []
-    for doc in docs:
-        raw = doc.to_dict() or {}
-        raw['id'] = doc.id
+    for raw in docs:
         item = normalize_product(normalize_item_market_fields(raw, fallback_country=market), fallback_country=market)
         if _usable(item, market):
-            products.append(item)
+            from services.public_product_service import secure_image_fields
+
+            products.append(secure_image_fields(item))
 
     products = _dedupe(products)
     products.sort(key=_score, reverse=True)
@@ -108,6 +101,14 @@ def build_home_feed(country: str = 'es', limit: int = 40) -> dict[str, Any]:
     online = [p for p in products if p.get('isOnline') is not False]
     surprise = products[:]
     rng.shuffle(surprise)
+    # Mix stores so one big feed (DHgate) cannot fill every section.
+    from services.catalog_snapshot import interleave_by_store
+
+    products = interleave_by_store(products)
+    hot = interleave_by_store(hot)
+    online = interleave_by_store(online)
+    fresh = interleave_by_store(fresh)
+    surprise = interleave_by_store(surprise)
 
     used: set[str] = set()
     sections = {

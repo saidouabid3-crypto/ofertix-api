@@ -24,7 +24,8 @@ from services.public_product_service import (
     prepare_public_product,
     sanitize_public_product,
 )
-from services.smart_search_service import rank_search_results
+from services.smart_search_service import category_matches, rank_search_results
+from services.catalog_snapshot import interleave_by_store, visible_products
 
 
 class ProductSearchRequest(BaseModel):
@@ -49,40 +50,13 @@ def _require_catalog() -> None:
 
 
 def _stream_products(read_limit: int) -> list[dict]:
+    """Visible products from the shared cached snapshot.
+
+    read_limit is kept for callers; the snapshot covers every campaign so a
+    store with high document ids is never cut off (see catalog_snapshot).
+    """
     _require_catalog()
-    # Page by document id so a request is not stuck on the same first slice.
-    # A missing composite index falls back to one unordered page.
-    page_size = 200
-    collected: list = []
-    cursor = None
-    try:
-        while len(collected) < read_limit:
-            remaining = read_limit - len(collected)
-            query = (
-                db.collection("products")
-                .where(filter=FieldFilter("visibleToUsers", "==", True))
-                .order_by("__name__")
-            )
-            if cursor is not None:
-                query = query.start_after(cursor)
-            docs = safe_stream(
-                query,
-                limit=min(page_size, remaining),
-                context="products_public",
-            )
-            if not docs:
-                break
-            collected.extend(docs)
-            cursor = docs[-1]
-            if len(docs) < min(page_size, remaining):
-                break
-    except FailedPrecondition:
-        collected = safe_stream(
-            db.collection("products"),
-            limit=read_limit,
-            context="products_fallback",
-        )
-    return [{"id": doc.id, **(doc.to_dict() or {})} for doc in collected[:read_limit]]
+    return visible_products(db)
 
 
 async def _load_public_product(product_id: str, market: str) -> dict | None:
@@ -108,7 +82,7 @@ async def _load_public_product(product_id: str, market: str) -> dict | None:
     except Exception:
         pass
 
-    raw_docs = await asyncio.to_thread(_stream_products, 800)
+    raw_docs = await asyncio.to_thread(_stream_products, 0)
     for raw in raw_docs:
         if str(raw.get("id") or "") != product_id:
             continue
@@ -133,9 +107,8 @@ def _build_products_response(
         item = prepare_public_product(raw, market)
         if not is_usable_public_product(item, market):
             continue
-        if category and category not in str(
-            item.get("categoryGroup") or item.get("category") or ""
-        ).lower():
+        item_category = str(item.get("categoryGroup") or item.get("category") or "").lower()
+        if category and category not in item_category and not category_matches(category, item_category):
             continue
         if store and store not in str(item.get("store") or item.get("source") or "").lower():
             continue
@@ -155,6 +128,9 @@ def _build_products_response(
 
     if config.get("smartRankingEnabled", True):
         candidates.sort(key=lambda x: x.get("publicRankScore", 50), reverse=True)
+    if not store:
+        # One store must not flood a page (DHgate filled every slot).
+        candidates = interleave_by_store(candidates)
 
     offset = (page - 1) * limit
     paginated = candidates[offset: offset + limit]
@@ -232,7 +208,31 @@ async def get_product_deal_verdict(product_id: str, country: str = "es"):
     if item is None:
         # Hidden and missing products intentionally share the same response.
         raise HTTPException(status_code=404, detail="Product not found")
-    return analyze_deal_verdict(item, market=market)
+    return _honest_deal_verdict(analyze_deal_verdict(item, market=market), item)
+
+
+_UNSOURCED_POSITIVE_CODES = {"trusted_product", "high_quality", "good_price_confidence"}
+
+
+def _honest_deal_verdict(result: dict, item: dict) -> dict:
+    """No verdict without sourced data; no positive trust claims from catalog scores."""
+    from core.locale_context import get_locale
+    from services.ai_verdict_policy import NO_DATA_NOTE, has_sourced_price_data, pick_language
+
+    if has_sourced_price_data(item):
+        return result
+    language = pick_language(getattr(get_locale(), "language", "es"))
+    result = dict(result)
+    result["verdict"] = None
+    result["label"] = None
+    result["verdictNote"] = NO_DATA_NOTE[language]
+    result["reasons"] = [
+        reason for reason in result.get("reasons") or []
+        if not (isinstance(reason, dict) and (
+            reason.get("code") in _UNSOURCED_POSITIVE_CODES or reason.get("type") == "positive"
+        ))
+    ]
+    return result
 
 
 @router.post("/api/products/search")

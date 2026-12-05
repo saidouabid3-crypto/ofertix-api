@@ -251,7 +251,13 @@ class BannerAdService:
         limit = max(1, min(int(limit or 20), 50))
         placement_key = (placement or "").strip().lower() or None
         country_key = (country or "").strip().lower() or None
-        docs = list(_collection().where("isActive", "==", True).limit(100).stream())
+        from services.ttl_cache import cached, owner_id
+
+        collection = _collection()
+        docs = cached(
+            f"banners_active:{owner_id(collection)}",
+            lambda: list(collection.where("isActive", "==", True).limit(100).stream()),
+        )
         now = _utcnow()
         items = []
         for doc in docs:
