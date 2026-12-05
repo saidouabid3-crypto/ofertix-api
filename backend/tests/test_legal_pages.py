@@ -43,3 +43,25 @@ def test_privacy_terms_and_delete_account_are_public_html():
     delete = pages["/delete-account"].text
     assert "Eliminar cuenta" in delete
     assert "Delete account" in delete
+
+    for path in ("/privacy", "/delete-account"):
+        text = pages[path].text
+        assert "https://alvenook.com/privacidad/" in text
+        assert "https://alvenook.com/eliminar-cuenta/" in text
+        assert "Firebase Authentication" in text
+        assert "Firestore" in text
+        assert "Analytics" in text
+        assert "Crashlytics" in text
+        assert "advertising ID" in text
+        assert "Cloudinary" in text
+        assert "Gemini" in text
+        assert "/api/account/export" in text
+        assert "banner" in text.lower()
+        lowered = text.lower()
+        assert "voz" in lowered or "voice" in lowered
+        assert "cámara" in lowered or "camera" in lowered
+        assert "ubicación" in lowered or "location" in lowered
+        assert "favorit" in lowered
+        assert "alerta" in lowered
+        assert "token" in lowered
+        assert "impact.com" in text
