@@ -98,6 +98,12 @@ class _MemoryLayer:
         self._insertion_order.clear()
         return count
 
+    def drop_prefix(self, prefix: str) -> int:
+        keys = [key for key in list(self._store) if key.startswith(prefix)]
+        for key in keys:
+            self._evict(key)
+        return len(keys)
+
     def _evict(self, key: str) -> None:
         self._store.pop(key, None)
         try:
@@ -283,6 +289,10 @@ class CatalogEdgeCache:
     def clear(self) -> dict[str, Any]:
         cleared = self._mem.clear()
         return {"ok": True, "clearedEntries": cleared}
+
+    def invalidate_prefix(self, prefix: str) -> int:
+        """Drop rendered pages after the listing snapshot is rebuilt."""
+        return self._mem.drop_prefix(prefix)
 
     def mark_warmup_done(self) -> None:
         self._metrics.last_warmup_at = datetime.now(timezone.utc).isoformat()

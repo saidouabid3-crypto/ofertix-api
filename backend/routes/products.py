@@ -54,9 +54,69 @@ def _stream_products(read_limit: int) -> list[dict]:
 
     read_limit is kept for callers; the snapshot covers every campaign so a
     store with high document ids is never cut off (see catalog_snapshot).
+    The first page does not call this when a listing snapshot exists.
     """
     _require_catalog()
     return visible_products(db)
+
+
+def _load_catalog_rows(
+    read_limit: int,
+    *,
+    category: str,
+    store: str,
+    page: int,
+    limit: int,
+) -> list[dict]:
+    """First page from the precomputed snapshot; filters stay bounded.
+
+    A missing snapshot uses a few short id-range reads (so REVEL is included)
+    and schedules a full rebuild off the request. The collection scan remains
+    the fallback for tests and for a snapshot that cannot be built.
+    """
+    from services.listing_snapshot import (
+        bounded_query,
+        fast_sample,
+        memory_index,
+        persist_from_rows,
+        product_page,
+        schedule_rebuild,
+        search_index,
+    )
+
+    if not category and not store:
+        # The in-memory index is the whole catalog (0 reads) once warmup or a
+        # rebuild has loaded it, so later pages and hasMore stay honest.
+        index = memory_index()
+        if index is None and page > 1:
+            index = search_index(db)
+        if index is not None:
+            return index
+        if page == 1:
+            page_rows = product_page(db)
+            if page_rows is not None:
+                return page_rows
+            sample = fast_sample(db)
+            if sample is not None:
+                schedule_rebuild(db)
+                return sample
+        rows = _stream_products(read_limit)
+        persist_from_rows(db, rows)
+        return rows
+
+    index = search_index(db)
+    if index is not None:
+        return index
+    cap = min(max(limit * 4, 40), 80)
+    bounded = bounded_query(db, store=store, category=category, cap=cap)
+    if bounded:
+        return bounded
+    # A category query that succeeds with nothing is the answer. An empty
+    # store equality still falls through so a substring store filter can
+    # use the full snapshot when the index is not built yet.
+    if bounded is not None and category and not store:
+        return bounded
+    return _stream_products(read_limit)
 
 
 async def _load_public_product(product_id: str, market: str) -> dict | None:
@@ -173,7 +233,14 @@ async def get_products(
     async def _load() -> dict:
         config, raw_docs = await asyncio.gather(
             asyncio.to_thread(load_catalog_config),
-            asyncio.to_thread(_stream_products, read_limit),
+            asyncio.to_thread(
+                _load_catalog_rows,
+                read_limit,
+                category=wanted_category,
+                store=wanted_store,
+                page=page,
+                limit=limit,
+            ),
         )
         return _build_products_response(
             raw_docs, config, market, limit, page, wanted_category, wanted_store
@@ -261,11 +328,21 @@ async def search_products(payload: ProductSearchRequest):
     )
 
     async def _load() -> dict:
-        # Rank every product in the cached snapshot. A scan window here
-        # stopped on DHgate ids and never reached later stores such as REVEL.
+        # Rank the whole catalog from the in-memory index (or its shards).
+        # A scan window here used to stop on DHgate ids and miss REVEL.
+        from services.listing_snapshot import persist_from_rows, search_index
+
+        def _rows() -> list[dict]:
+            index = search_index(db)
+            if index is not None:
+                return index
+            rows = _stream_products(0)
+            persist_from_rows(db, rows)
+            return rows
+
         config, raw_docs = await asyncio.gather(
             asyncio.to_thread(load_catalog_config),
-            asyncio.to_thread(_stream_products, 0),
+            asyncio.to_thread(_rows),
         )
 
         # Build public candidate pool (same eligibility as /products)

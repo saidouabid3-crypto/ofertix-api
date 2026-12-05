@@ -7,6 +7,22 @@
         {"fieldPath": "visibleToUsers", "order": "ASCENDING"},
         {"fieldPath": "__name__", "order": "ASCENDING"}
       ]
+    },
+    {
+      "collectionGroup": "products",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath": "visibleToUsers", "order": "ASCENDING"},
+        {"fieldPath": "categoryGroup", "order": "ASCENDING"}
+      ]
+    },
+    {
+      "collectionGroup": "products",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath": "visibleToUsers", "order": "ASCENDING"},
+        {"fieldPath": "store", "order": "ASCENDING"}
+      ]
     }
   ],
   "fieldOverrides": []

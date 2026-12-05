@@ -9,6 +9,11 @@ Box (higher campaign ids) were never read, even with ?store=REVEL.
 Now the whole visible catalog (up to CATALOG_SNAPSHOT_MAX docs) is read once
 per cache TTL and every listing, search, feed and detail lookup filters that
 snapshot in memory. That fixes visibility and cuts Firestore reads.
+
+Request paths must not call this on a cold cache. GET /products and
+GET /coupons read the precomputed page in services.listing_snapshot
+(one document, or memory). This full read rebuilds that page and is the
+fallback for search when index shards are not stored yet.
 """
 
 from __future__ import annotations

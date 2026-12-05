@@ -306,6 +306,9 @@ async def recategorize_products(
             from services.catalog_snapshot import invalidate
 
             invalidate()
+            from services.listing_snapshot import schedule_rebuild
+
+            schedule_rebuild(db)
         return report
 
     return await asyncio.to_thread(_run)
