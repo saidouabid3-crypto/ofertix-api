@@ -49,6 +49,20 @@ def _require_catalog() -> None:
         raise HTTPException(status_code=503, detail="Catalog is temporarily unavailable")
 
 
+def _cached_product(product_id: str) -> dict | None:
+    """Find one product in the listing already in memory. Does not scan."""
+    from services.listing_snapshot import memory_index, product_page
+
+    pools = [memory_index(), product_page(db)]
+    for pool in pools:
+        if not pool:
+            continue
+        for raw in pool:
+            if str(raw.get("id") or "") == product_id:
+                return raw
+    return None
+
+
 def _stream_products(read_limit: int) -> list[dict]:
     """Visible products from the shared cached snapshot.
 
@@ -142,12 +156,10 @@ async def _load_public_product(product_id: str, market: str) -> dict | None:
     except Exception:
         pass
 
-    raw_docs = await asyncio.to_thread(_stream_products, 0)
-    for raw in raw_docs:
-        if str(raw.get("id") or "") != product_id:
-            continue
-        return _prepare(raw)
-    return None
+    cached = await asyncio.to_thread(_cached_product, product_id)
+    if cached is None:
+        return None
+    return _prepare(cached)
 
 
 def _build_products_response(
@@ -330,12 +342,16 @@ async def search_products(payload: ProductSearchRequest):
     async def _load() -> dict:
         # Rank the whole catalog from the in-memory index (or its shards).
         # A scan window here used to stop on DHgate ids and miss REVEL.
-        from services.listing_snapshot import persist_from_rows, search_index
+        from services.listing_snapshot import fast_sample, persist_from_rows, schedule_rebuild, search_index
 
         def _rows() -> list[dict]:
             index = search_index(db)
             if index is not None:
                 return index
+            sample = fast_sample(db)
+            if sample is not None:
+                schedule_rebuild(db)
+                return sample
             rows = _stream_products(0)
             persist_from_rows(db, rows)
             return rows

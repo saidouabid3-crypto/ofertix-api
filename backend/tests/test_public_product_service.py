@@ -94,3 +94,16 @@ def test_sync_image_filter_does_not_block_an_active_event_loop():
         )
 
     assert asyncio.run(invoke()) == ["https://example.com/one.jpg"]
+
+
+def test_sync_image_filter_does_not_contact_hosts(monkeypatch):
+    import core.image_validator as image_validator
+
+    async def _boom(url):
+        raise AssertionError(f"image host was contacted: {url}")
+
+    monkeypatch.setattr(image_validator, "_url_alive", _boom)
+    assert filter_valid_images_sync(
+        ["https://cdn.example/a.jpg", "not-a-url", "https://cdn.example/b.jpg"],
+        max_images=3,
+    ) == ["https://cdn.example/a.jpg", "https://cdn.example/b.jpg"]

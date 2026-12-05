@@ -45,12 +45,11 @@ async def filter_valid_images(urls: Iterable[str], *, max_images: int = _MAX_IMA
 
 
 def filter_valid_images_sync(urls: Iterable[str], *, max_images: int = _MAX_IMAGES) -> list[str]:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(filter_valid_images(urls, max_images=max_images))
+    """Keep http(s) URLs. Do not contact the hosts.
 
-    # A synchronous normalizer can run inside an async request handler. Starting
-    # or blocking that active loop is invalid, so retain sanitized URLs and let
-    # the dedicated async validator handle network checks where required.
+    /home-feed and /products normalize on a worker thread. From that thread
+    there is no running event loop, so the old path ran a live HEAD per image
+    with a 4s timeout. A feed of hundreds of products then waited on every
+    image host. Import-time checks still use filter_valid_images.
+    """
     return _candidate_urls(urls, max_images)[:max_images]

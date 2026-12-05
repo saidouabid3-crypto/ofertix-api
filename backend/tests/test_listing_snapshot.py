@@ -499,3 +499,151 @@ def test_fast_sample_reaches_revel_without_reading_the_big_store():
     assert any(row["store"] == "REVEL" for row in rows)
     assert db.reads <= len(listing.SAMPLE_CURSORS) * listing.SAMPLE_LIMIT
     assert db.reads < 400
+
+
+def test_feed_window_uses_the_page_not_the_whole_index():
+    rows = [
+        _product("DHgate", f"Toy {i}", "toys") | {"id": f"dh{i}", "category": "toys", "categoryGroup": "toys"}
+        for i in range(2000)
+    ]
+    rows.append(_product("REVEL", "SEAT Ibiza 1", "automotive") | {"id": "revel-1", "category": "automotive", "categoryGroup": "automotive"})
+    listing.prime_index(rows)
+    window = listing.feed_window(object())
+    assert window is not None
+    assert len(window) <= listing.MAX_WINDOW
+    assert len(window) < 2000
+    assert any(row["id"] == "revel-1" for row in window)
+
+
+def test_home_feed_prepares_the_window_only(monkeypatch):
+    from services.discovery_feed_service import build_discovery_feed, prepare_public_product
+
+    rows = [
+        _product("DHgate", f"Toy {i}", "toys") | {"id": f"dh{i}"}
+        for i in range(800)
+    ]
+    rows.append(_product("REVEL", "SEAT Ibiza 9", "automotive") | {"id": "revel-9"})
+    for row in rows:
+        row["affiliateUrl"] = f"https://aff.example/{row['id']}"
+    listing.prime_index(rows)
+    calls = []
+    real = prepare_public_product
+
+    def _count(raw, market):
+        calls.append(raw.get("id"))
+        return real(raw, market)
+
+    monkeypatch.setattr("services.discovery_feed_service.prepare_public_product", _count)
+    feed = build_discovery_feed(country="es", limit=40, day_seed="2026-12-05", variant="A")
+    assert len(calls) <= listing.MAX_WINDOW
+    assert len(calls) < 800
+    assert "revel-9" in {item["id"] for item in feed["products"]} or any(
+        item.get("id") == "revel-9"
+        for section in feed["sections"].values()
+        for item in section
+    )
+
+
+def test_home_feed_missing_snapshot_does_not_read_800(monkeypatch):
+    from services.discovery_feed_service import _fetch_usable_products
+
+    db = _catalog(dhgate=800, revel=5, bat=5)
+    for doc in db.products:
+        doc._data["affiliateUrl"] = f"https://aff.example/{doc.id}"
+    monkeypatch.setattr("services.discovery_feed_service.db", db)
+    monkeypatch.setattr(
+        "services.discovery_feed_service.prepare_public_product",
+        lambda raw, _m: dict(raw),
+    )
+    monkeypatch.setattr(
+        "services.discovery_feed_service.is_usable_public_product",
+        lambda _i, _m: True,
+    )
+    started = time.perf_counter()
+    products = _fetch_usable_products("es", 800)
+    elapsed = time.perf_counter() - started
+    assert any(item["store"] == "REVEL" for item in products)
+    assert db.reads <= 100
+    assert db.reads < 800
+    assert elapsed < 3
+
+
+def test_product_detail_uses_the_index_instead_of_a_scan(monkeypatch):
+    from routes import products as product_routes
+
+    class _Broken:
+        def collection(self, _name):
+            return self
+
+        def document(self, _doc_id):
+            return self
+
+        def get(self):
+            raise RuntimeError("firestore get failed")
+
+    listing.prime_index([
+        _product("REVEL", "SEAT Ibiza 3", "automotive") | {"id": "revel-3"},
+    ])
+    monkeypatch.setattr(product_routes, "db", _Broken())
+    monkeypatch.setattr(product_routes, "_stream_products", lambda _n: (_ for _ in ()).throw(AssertionError("scan")))
+    found = product_routes._cached_product("revel-3")
+    assert found is not None and found["store"] == "REVEL"
+    item = asyncio.run(product_routes._load_public_product("revel-3", "es"))
+    assert item is not None
+    assert item["category"] == "automotive"
+
+
+def test_reel_social_reads_follow_the_page_not_the_candidate_list():
+    from repositories.smart_reel_repository import SmartReelRepository
+
+    social: list[str] = []
+
+    class _Snap:
+        exists = False
+
+    class _Social:
+        def document(self, doc_id):
+            social.append(doc_id)
+            return self
+
+        def get(self):
+            return _Snap()
+
+    class _Doc:
+        def __init__(self, i):
+            self.id = f"reel-{i}"
+            self._data = {
+                "id": self.id,
+                "status": "approved",
+                "creator_id": f"creator-{i}",
+                "title": f"Deal {i}",
+                "store": "Shop",
+                "current_price": 10,
+                "currency": "EUR",
+                "video_mp4_url": "https://example.com/v.mp4",
+                "hot_score": 50,
+                "deal_score": 10,
+            }
+
+        def to_dict(self):
+            return dict(self._data)
+
+    class _Reels:
+        def where(self, *_a, **_k):
+            return self
+
+        def limit(self, _n):
+            return self
+
+        def stream(self):
+            return iter(_Doc(i) for i in range(40))
+
+    repo = SmartReelRepository.__new__(SmartReelRepository)
+    repo.collection = _Reels()
+    repo.likes_collection = _Social()
+    repo.saves_collection = _Social()
+    repo.follows_collection = _Social()
+    items, _, _ = repo.list_feed(limit=5, viewer_id="user-1")
+    assert len(items) == 5
+    assert len(social) <= 5 * 3
+    assert len(social) < 40

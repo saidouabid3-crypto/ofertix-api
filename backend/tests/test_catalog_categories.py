@@ -80,6 +80,23 @@ def test_public_normalization_keeps_the_garden_label():
         }
     )
     assert product["category"] == CATEGORY_CASA
+    kept = normalize_product(
+        {
+            "name": "flowering ring compacto laptop",
+            "description": "shoe phone watch " * 40,
+            "category": "automotive",
+            "categoryGroup": "automotive",
+            "categoryConfidence": 0.96,
+            "newPrice": 20,
+            "currency": "EUR",
+            "image": "https://cdn.example/car.jpg",
+            "images": ["https://cdn.example/car.jpg"],
+            "store": "REVEL",
+            "affiliateUrl": "https://example.com/car",
+        }
+    )
+    assert kept["category"] == "automotive"
+    assert kept["categoryReason"] == "stored"
     assert product["categoryGroup"] == CATEGORY_CASA
     assert product["currency"] == "USD"
     assert product["verdict"] is None
