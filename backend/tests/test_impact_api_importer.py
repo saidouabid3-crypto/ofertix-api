@@ -1356,6 +1356,361 @@ def test_small_eu_catalog_is_finished_after_the_run_cap():
     assert result["capped"] is True
 
 
+def test_oppo_es_integer_prices_are_cents_and_other_catalogs_stay_major_units():
+    """Live Impact rows, not a blanket /100.
+
+    Campaign 38996 catalog 26650 stores CurrentPrice/OriginalPrice as integer
+    cents (27900/37900 for Reno13 F, whose struck shelf price is 379.00 EUR;
+    179900 for Find X10 Pro Max, published at 1,799 EUR; 1490/1990 for the
+    45W charger). Partner docs type those fields as major-unit strings
+    ("719.10"). REVEL 304 and DHgate 44193.97 are already major units.
+    A decimal on the OPPO catalog is left alone. Currency is not converted.
+    """
+    now = "2026-12-07T17:39:33+00:00"
+    reno = map_impact_item(
+        {
+            "Id": "product_26650_5011100436",
+            "CatalogId": "26650",
+            "CampaignId": "38996",
+            "CampaignName": "OPPO ES",
+            "CatalogItemId": "5011100436",
+            "Name": "OPPO Reno13 F 5G 8 GB RAM + 256 GB ROM Graphite Grey",
+            "Description": "Smartphone con bater&#237;a de 5800 mAh &amp; carga SUPERVOOC de 45W",
+            "Manufacturer": "OPPO",
+            "Url": "https://oppoes.pxf.io/c/7309125/3254208/38996?prodsku=5011100436",
+            "ImageUrl": "https://opsg-imgcdn-eu.heytapimg.com/media/202610/23/5257118e1ad45e4d073f85a33bc7adb9.png",
+            "CurrentPrice": "27900",
+            "OriginalPrice": "37900",
+            "DiscountPercentage": "",
+            "Currency": "EUR",
+            "StockAvailability": "InStock",
+            "Category": "Electronics > Communications > Telephony > Mobile Phones",
+            "Mpn": "5011100436",
+        },
+        market=_spain_market(),
+        catalog_id="26650",
+        now=now,
+        run_id="run-oppo",
+        catalog_currency="EUR",
+    )
+    assert reno is not None
+    assert reno[0] == "impact_38996_5011100436"
+    assert reno[1]["newPrice"] == 279.0
+    assert reno[1]["oldPrice"] == 379.0
+    assert reno[1]["discount"] == 26
+    assert reno[1]["currency"] == "EUR"
+    assert reno[1]["currencyCode"] == "EUR"
+    assert "batería" in reno[1]["description"]
+    assert "&" in reno[1]["description"]
+    assert "&#039;" not in reno[1]["description"]
+    assert "&amp;" not in reno[1]["description"]
+
+    flagship = map_impact_item(
+        _item(
+            30,
+            CampaignId="38996",
+            CampaignName="OPPO ES",
+            CatalogId="26650",
+            CatalogItemId="5011100958",
+            Name="OPPO Find X10 Pro Max 12GB + 512GB Luna White",
+            CurrentPrice=179900,
+            OriginalPrice="",
+            DiscountPercentage="",
+            Currency="EUR",
+        ),
+        market=_spain_market(),
+        catalog_id="26650",
+        now=now,
+        run_id="run-oppo",
+        catalog_currency="EUR",
+    )
+    assert flagship is not None
+    assert flagship[1]["newPrice"] == 1799.0
+    assert flagship[1]["oldPrice"] == 0
+    assert flagship[1]["currency"] == "EUR"
+
+    charger = map_impact_item(
+        _item(
+            31,
+            CampaignId="38996",
+            CatalogId="26650",
+            CatalogItemId="5051100478",
+            Name="OPPO SUPERVOOC 45W Charger",
+            CurrentPrice="1490",
+            OriginalPrice="1990",
+            DiscountPercentage="",
+            Currency="EUR",
+        ),
+        market=_spain_market(),
+        catalog_id="26650",
+        now=now,
+        run_id="run-oppo",
+        catalog_currency="EUR",
+    )
+    assert charger is not None
+    assert charger[1]["newPrice"] == 14.9
+    assert charger[1]["oldPrice"] == 19.9
+    assert charger[1]["currency"] == "EUR"
+
+    already_major = map_impact_item(
+        _item(
+            32,
+            CampaignId="38996",
+            CatalogId="26650",
+            CurrentPrice="14.90",
+            OriginalPrice="19.90",
+            DiscountPercentage="",
+            Currency="EUR",
+        ),
+        market=_spain_market(),
+        catalog_id="26650",
+        now=now,
+        run_id="run-oppo",
+        catalog_currency="EUR",
+    )
+    assert already_major is not None
+    assert already_major[1]["newPrice"] == 14.9
+    assert already_major[1]["oldPrice"] == 19.9
+
+    revel = map_impact_item(
+        _item(
+            33,
+            CampaignId="46934",
+            CampaignName="REVEL",
+            CatalogId="revel-es",
+            Name="SEAT IBIZA",
+            CurrentPrice="304",
+            OriginalPrice="368",
+            DiscountPercentage="",
+            Currency="EUR",
+        ),
+        market=_spain_market(),
+        catalog_id="revel-es",
+        now=now,
+        run_id="run-revel",
+        catalog_currency="EUR",
+    )
+    assert revel is not None
+    assert revel[1]["newPrice"] == 304
+    assert revel[1]["oldPrice"] == 368
+    assert revel[1]["currency"] == "EUR"
+
+    tractor = map_impact_item(
+        _item(
+            34,
+            CampaignId="12108",
+            CampaignName="DHgate",
+            CatalogId="dhgate",
+            Name="High end 1404 agricultural tractor",
+            CurrentPrice="44193.97",
+            OriginalPrice="",
+            DiscountPercentage="",
+            Currency="EUR",
+        ),
+        market=_spain_market(),
+        catalog_id="dhgate",
+        now=now,
+        run_id="run-dh",
+        catalog_currency="EUR",
+    )
+    assert tractor is not None
+    assert tractor[1]["newPrice"] == 44193.97
+    assert tractor[1]["currency"] == "EUR"
+
+
+def test_catalog_titles_decode_html_entities_without_scaling_the_price():
+    now = "2026-12-07T00:00:00+00:00"
+    # Title and price taken from the live DHgate campaign 12108 row.
+    earrings = map_impact_item(
+        {
+            "Id": "product_dh_earrings",
+            "CatalogId": "dhgate",
+            "CampaignId": "12108",
+            "CampaignName": "DHgate",
+            "CatalogItemId": "earrings-1",
+            "Name": "925 Sterling Silver Long Blue Crystal Love Earrings For Women&#039;S",
+            "Description": "Fits a 1/4&quot; bracelet &amp; gift box",
+            "Bullets": ["Men&#039;s and women&#039;s"],
+            "Url": "https://dhgate.example/c/12108?prodsku=earrings-1",
+            "ImageUrl": "https://cdn.example/earrings.jpg",
+            "CurrentPrice": "5.16",
+            "OriginalPrice": "5.16",
+            "DiscountPercentage": "",
+            "Currency": "EUR",
+            "StockAvailability": "InStock",
+            "Category": "Jewelry",
+        },
+        market=_spain_market(),
+        catalog_id="dhgate",
+        now=now,
+        run_id="run-dh",
+        catalog_currency="EUR",
+    )
+    assert earrings is not None
+    assert earrings[1]["fullTitle"] == "925 Sterling Silver Long Blue Crystal Love Earrings For Women\u0027S"
+    assert "&#039;" not in earrings[1]["name"]
+    assert earrings[1]["description"] == 'Fits a 1/4" bracelet & gift box'
+    assert earrings[1]["newPrice"] == 5.16
+    assert earrings[1]["currency"] == "EUR"
+
+    bullets = map_impact_item(
+        _item(35, Description="", Bullets=["Men&#039;s case &amp; strap"]),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-1",
+    )
+    assert bullets is not None
+    assert bullets[1]["description"] == "Men's case & strap"
+
+    coupon = map_coupon(
+        {
+            "PromotionTitle": "10% off Women&#039;s",
+            "PromotionIds": "promo-women",
+            "GenericRedemptionCode": "SAVE",
+        },
+        campaign={"CampaignId": "12108", "CampaignName": "DHgate"},
+        kind="promo",
+        now=now,
+    )
+    assert coupon is not None
+    assert coupon[1]["title"] == "10% off Women's"
+    assert coupon[1]["description"] == "10% off Women's"
+
+
+def test_next_import_upserts_corrected_oppo_price_without_deleting_the_row():
+    doc_id = "impact_38996_5011100436"
+    api = _Api(
+        campaigns=[{
+            "CampaignId": "38996",
+            "CampaignName": "OPPO ES",
+            "AdvertiserId": "oppo",
+            "ShippingRegions": ["SPAIN"],
+            "TrackingLink": "https://oppoes.pxf.io/c/7309125/3254208/38996",
+        }],
+        catalogs=[{
+            "Id": "26650",
+            "CampaignId": "38996",
+            "Currency": "EUR",
+            "Name": "OPPO ES",
+            "NumberOfItems": "1",
+        }],
+        items={"26650": [{
+            "Id": "product_26650_5011100436",
+            "CatalogId": "26650",
+            "CampaignId": "38996",
+            "CampaignName": "OPPO ES",
+            "CatalogItemId": "5011100436",
+            "Name": "OPPO Reno13 F 5G 8 GB RAM + 256 GB ROM Graphite Grey",
+            "Description": "Carga SUPERVOOC &amp; bater&#237;a de 5800 mAh",
+            "Url": "https://oppoes.pxf.io/c/7309125/3254208/38996?prodsku=5011100436",
+            "ImageUrl": "https://opsg-imgcdn-eu.heytapimg.com/media/202610/23/5257118e1ad45e4d073f85a33bc7adb9.png",
+            "CurrentPrice": "27900",
+            "OriginalPrice": "37900",
+            "DiscountPercentage": "",
+            "Currency": "EUR",
+            "StockAvailability": "InStock",
+            "Category": "Electronics",
+        }]},
+    )
+    store = _Store()
+    store.docs[("products", doc_id)] = {
+        "id": doc_id,
+        "name": "OPPO Reno13 F 5G 8 GB RAM + 256 GB ROM Graphite Grey",
+        "newPrice": 27900.0,
+        "oldPrice": 37900.0,
+        "currency": "EUR",
+        "source": "impact_api",
+        "keeper": "do-not-delete",
+    }
+    result = _run(api, store)
+    products = _products(store)
+    assert set(products) == {doc_id}
+    product = products[doc_id]
+    assert product["newPrice"] == 279.0
+    assert product["oldPrice"] == 379.0
+    assert product["currency"] == "EUR"
+    assert product["description"] == "Carga SUPERVOOC & batería de 5800 mAh"
+    assert product["keeper"] == "do-not-delete"
+    assert result["counts"]["imported"] == 1
+    assert result["counts"]["expired"] == 0
+
+
+def test_csv_impact_feed_uses_the_same_price_and_entity_rules():
+    from importers.impact import build_impact_product
+
+    reno = build_impact_product({
+        "Sku": "5011100436",
+        "Program Id": "38996",
+        "Catalog Id": "26650",
+        "Program Names": "OPPO ES",
+        "Name": "OPPO Reno13 F 5G Women&#039;s edition",
+        "Description": "5800 mAh &amp; 45W",
+        "Image Url": "https://cdn.example/reno.jpg",
+        "Url": "https://oppoes.pxf.io/c/7309125/3254208/38996?prodsku=5011100436",
+        "Current Price": "27900",
+        "Original Price": "37900",
+        "Currency": "EUR",
+    })
+    assert reno is not None
+    assert reno["newPrice"] == 279.0
+    assert reno["oldPrice"] == 379.0
+    assert reno["currency"] == "EUR"
+    assert reno["fullTitle"] == "OPPO Reno13 F 5G Women's edition"
+    assert reno["description"] == "5800 mAh & 45W"
+
+    ibiza = build_impact_product({
+        "Sku": "ibiza",
+        "Program Id": "46934",
+        "Catalog Id": "revel-es",
+        "Program Names": "REVEL",
+        "Name": "SEAT IBIZA",
+        "Image Url": "https://cdn.example/ibiza.jpg",
+        "Url": "https://revel.example/ibiza",
+        "Current Price": "304",
+        "Original Price": "368",
+        "Currency": "EUR",
+    })
+    assert ibiza is not None
+    assert ibiza["newPrice"] == 304
+    assert ibiza["oldPrice"] == 368
+    assert ibiza["currency"] == "EUR"
+
+
+def test_home_feed_preparation_keeps_a_corrected_impact_price():
+    """/home-feed reads stored name and newPrice. It does not scale them."""
+    from services.public_product_service import prepare_public_product
+
+    item = prepare_public_product(
+        {
+            "id": "impact_38996_5011100436",
+            "name": "OPPO Reno13 F 5G",
+            "fullTitle": "OPPO Reno13 F 5G",
+            "description": "Carga SUPERVOOC & batería",
+            "newPrice": 279.0,
+            "oldPrice": 379.0,
+            "currency": "EUR",
+            "image": "https://cdn.example/reno.jpg",
+            "source": "impact_api",
+            "countryCode": "es",
+            "country": "es",
+            "shipsTo": ["es"],
+            "availableCountries": ["es"],
+            "status": "active",
+            "visibleToUsers": True,
+            "category": "phones",
+            "categoryGroup": "phones",
+            "categoryConfidence": 0.9,
+        },
+        "es",
+    )
+    assert item["newPrice"] == 279.0
+    assert item["oldPrice"] == 379.0
+    assert item["currency"] == "EUR"
+    assert item["name"] == "OPPO Reno13 F 5G"
+    assert "&#" not in item["description"]
+
+
 def test_catalog_priority_env_can_put_usd_first():
     usd = {"Id": "usd", "Currency": "USD", "ServiceAreas": "WORLDWIDE", "NumberOfItems": 1000}
     eur = {"Id": "eur", "Currency": "EUR", "ServiceAreas": ["SPAIN"], "NumberOfItems": 10}

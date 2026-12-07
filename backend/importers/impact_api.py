@@ -27,8 +27,9 @@ from urllib.parse import quote
 import httpx
 
 from core.market_config import SUPPORTED_MARKETS
+from importers.impact_prices import decode_catalog_text, impact_amount
 from utils.price_period import price_period_fields
-from utils.product_normalizer import clean_int, clean_price, clean_text
+from utils.product_normalizer import clean_int, clean_text
 from utils.product_standard import normalize_product
 
 _CURRENCY_CODE = re.compile(r"^[A-Z]{3}$")
@@ -563,10 +564,10 @@ def _out_of_stock(value: Any) -> bool:
 
 
 def _description(item: dict[str, Any], title: str) -> str:
-    text = clean_text(item.get("Description"))
+    text = decode_catalog_text(item.get("Description"))
     if text:
         return text
-    bullets = [clean_text(part) for part in _walk_strings(item.get("Bullets"))]
+    bullets = [decode_catalog_text(part) for part in _walk_strings(item.get("Bullets"))]
     bullets = [part for part in bullets if part]
     return " ".join(bullets) or title
 
@@ -663,14 +664,22 @@ def map_impact_item(
     if not campaign_id or not catalog_item_id:
         return None
 
-    title = clean_text(item.get("Name"))
+    title = decode_catalog_text(item.get("Name"))
     affiliate_url = clean_text(item.get("Url"))
     images = [https_url(url) for url in _http_urls(item.get("ImageUrl"), item.get("AdditionalImageUrls"))]
-    new_price = clean_price(item.get("CurrentPrice"))
+    # Campaign and catalog ids both count: the item and the parent catalog
+    # carry them, and a row is scaled only when one of those ids is a proven
+    # integer-cent catalog. The currency code is not changed.
+    price_ids = (
+        campaign_id,
+        item.get("CatalogId"),
+        catalog_id,
+    )
+    new_price = impact_amount(item.get("CurrentPrice"), *price_ids)
     if not title or not affiliate_url.startswith(("http://", "https://")) or not images or new_price <= 0:
         return None
 
-    original = clean_price(item.get("OriginalPrice"))
+    original = impact_amount(item.get("OriginalPrice"), *price_ids)
     old_price = original if original > new_price else 0.0
     category = clean_text(item.get("Category"))
     subcategory = clean_text(item.get("SubCategory"))
@@ -732,7 +741,7 @@ def map_impact_item(
     promo = _first_promotion(item)
     if promo:
         code = _redemption_code(promo)
-        promo_title = clean_text(promo.get("PromotionTitle"))
+        promo_title = decode_catalog_text(promo.get("PromotionTitle"))
         valid_until = _promotion_end(promo.get("PromotionEffectiveDates") or promo.get("EndDate"))
         if code:
             draft["promoCode"] = code
@@ -797,21 +806,21 @@ def map_coupon(
         ad_type = clean_text(record.get("Type")).upper()
         if ad_type != "COUPON" and not _redemption_code(record):
             return None
-        title = clean_text(record.get("Name") or record.get("DealName") or record.get("Description"))
+        title = decode_catalog_text(record.get("Name") or record.get("DealName") or record.get("Description"))
         identity = clean_text(record.get("Id"))
         campaign_id = clean_text(record.get("CampaignId") or campaign.get("CampaignId"))
         doc_id = f"impact_ad_{campaign_id}_{identity}".replace("/", "_")
         expires = _promotion_end(record.get("DealEndDate") or record.get("EndDate"))
-        description = clean_text(record.get("Description") or record.get("DealDescription") or title)
+        description = decode_catalog_text(record.get("Description") or record.get("DealDescription") or title)
     elif kind == "deal":
-        title = clean_text(record.get("Name") or record.get("PromotionTitle"))
+        title = decode_catalog_text(record.get("Name") or record.get("PromotionTitle"))
         identity = clean_text(record.get("Id"))
         campaign_id = clean_text(record.get("CampaignId") or campaign.get("CampaignId"))
         doc_id = f"impact_deal_{campaign_id}_{identity}".replace("/", "_")
         expires = _promotion_end(record.get("EndDate"))
-        description = clean_text(record.get("Description"))
+        description = decode_catalog_text(record.get("Description"))
     else:
-        title = clean_text(record.get("PromotionTitle"))
+        title = decode_catalog_text(record.get("PromotionTitle"))
         identity = clean_text(record.get("PromotionIds") or record.get("Id"))
         doc_id = f"impact_promo_{identity}".replace("/", "_")
         expires = _promotion_end(record.get("PromotionEffectiveDates") or record.get("EndDate"))

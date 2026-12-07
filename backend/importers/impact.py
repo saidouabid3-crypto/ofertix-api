@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 
 from core.firebase import db
+from importers.impact_prices import decode_catalog_text, impact_amount
 from utils.product_normalizer import (
     clean_int,
     clean_price,
@@ -65,14 +66,14 @@ def build_impact_product(row: dict) -> dict | None:
     catalog_id = clean_text(row.get("Catalog Id"))
     store = clean_text(row.get("Program Names")) or "Impact"
 
-    full_title = clean_text(row.get("Name"))
-    feed_description = clean_text(row.get("Description"))
+    full_title = decode_catalog_text(row.get("Name"))
+    feed_description = decode_catalog_text(row.get("Description"))
     image = clean_text(row.get("Image Url"))
     affiliate_url = clean_text(row.get("Url"))
     product_url = clean_text(row.get("Original Url")) or extract_original_url(affiliate_url)
 
-    new_price = clean_price(row.get("Current Price"))
-    old_price = clean_price(row.get("Original Price"))
+    new_price = impact_amount(row.get("Current Price"), program_id, catalog_id)
+    old_price = impact_amount(row.get("Original Price"), program_id, catalog_id)
     discount = clean_int(row.get("Discount Percentage"))
 
     category_name = clean_text(row.get("Category Name"))
