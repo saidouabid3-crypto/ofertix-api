@@ -16,7 +16,6 @@ services:
     # /health/ready returns HTTP 200 even when Firebase is absent (status "degraded").
     # Render treats any 2xx as healthy, so the first deploy is not blocked.
     healthCheckPath: /health/ready
-    autoDeploy: true
     autoDeployTrigger: commit
     envVars:
       # CI installs Python 3.11. runtime.txt pins 3.11.9. Render requires a full version.
