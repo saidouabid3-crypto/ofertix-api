@@ -62,7 +62,7 @@ PRODUCT_FIELDS = (
     "priceConfidence", "duplicateAction", "duplicateStatus", "hiddenAsDuplicate",
     "isHot", "featured", "rating", "reviewCount", "dealScore", "trustScore",
     "updatedAt", "createdAt", "importedAt",
-    "campaignId", "promoCode", "promoTitle",
+    "campaignId", "catalogId", "priceScale", "promoCode", "promoTitle",
 )
 
 COUPON_FIELDS = (
@@ -609,12 +609,35 @@ def read_visible_catalog(client: Any, max_docs: int) -> list[dict[str, Any]]:
     return rows
 
 
+def _persist_row_patches(client: Any, collection: str, patches: list[tuple[str, dict[str, Any]]]) -> None:
+    """Merge corrected fields onto existing documents. Never deletes them."""
+    for doc_id, patch in patches:
+        if not doc_id or not patch:
+            continue
+        try:
+            client.collection(collection).document(doc_id).set(patch, merge=True)
+        except Exception:
+            logger.warning("Catalog correction was not saved for %s", collection)
+            return
+
+
 def rebuild_products(client: Any) -> dict[str, Any]:
     from services.catalog_snapshot import snapshot_max
+    from importers.impact_prices import storage_patch
 
     if client is None:
         return {"ok": False}
     rows = read_visible_catalog(client, snapshot_max())
+    patches = []
+    for row in rows:
+        patch = storage_patch(row)
+        if not patch:
+            continue
+        row.update(patch)
+        doc_id = str(row.get("id") or "")
+        if doc_id:
+            patches.append((doc_id, patch))
+    _persist_row_patches(client, "products", patches)
     window = select_window(rows)
     index_rows = [slim_product(row) for row in rows]
     _store_snapshot(client, window, index_rows, len(rows))
@@ -645,11 +668,26 @@ def rebuild_coupons(client: Any) -> dict[str, Any]:
         logger.warning("Coupon snapshot was not rebuilt", exc_info=True)
         return {"ok": False}
     _count("bounded_docs", len(docs))
+    from importers.impact_prices import unescape_user_text
+
     items = []
+    coupon_patches: list[tuple[str, dict[str, Any]]] = []
     for doc in docs:
         row = _doc_row(doc)
-        if row is not None and str(row.get("status") or "active") == "active":
-            items.append(slim_coupon(row))
+        if row is None or str(row.get("status") or "active") != "active":
+            continue
+        patch = {}
+        for key in ("title", "description", "store", "discount_label"):
+            decoded = unescape_user_text(row.get(key))
+            if isinstance(row.get(key), str) and decoded != row.get(key):
+                patch[key] = decoded
+        doc_id = str(row.get("id") or "")
+        if patch:
+            row.update(patch)
+            if doc_id:
+                coupon_patches.append((doc_id, patch))
+        items.append(slim_coupon(row))
+    _persist_row_patches(client, "coupons", coupon_patches)
     payload = {"version": 1, "builtAt": _now(), "count": len(items), "items": items}
     _write_doc(client, COUPON_DOC, payload)
     _memory.set_coupons(items)

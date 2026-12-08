@@ -27,9 +27,14 @@ from urllib.parse import quote
 import httpx
 
 from core.market_config import SUPPORTED_MARKETS
-from importers.impact_prices import decode_catalog_text, impact_amount
+from importers.impact_prices import (
+    PRICE_SCALE_MAJOR,
+    decode_catalog_text,
+    impact_amount,
+    price_discount,
+)
 from utils.price_period import price_period_fields
-from utils.product_normalizer import clean_int, clean_text
+from utils.product_normalizer import clean_text
 from utils.product_standard import normalize_product
 
 _CURRENCY_CODE = re.compile(r"^[A-Z]{3}$")
@@ -578,15 +583,9 @@ def _category_path(category: str, subcategory: str) -> str:
     return category or subcategory
 
 
-def _discount(item: dict[str, Any], new_price: float, old_price: float) -> int:
-    raw = item.get("DiscountPercentage")
-    if str(raw or "").strip() not in {"", "0", "0.0", "0.00"}:
-        parsed = clean_int(raw)
-        if parsed > 0:
-            return parsed
-    if old_price > new_price > 0:
-        return int(round(((old_price - new_price) / old_price) * 100))
-    return 0
+def _discount(_item: dict[str, Any], new_price: float, old_price: float) -> int:
+    """Discount from the two prices only. A partner percentage is not copied."""
+    return price_discount(new_price, old_price)
 
 
 def _first_promotion(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -700,6 +699,7 @@ def map_impact_item(
         "newPrice": new_price,
         "oldPrice": old_price,
         "discount": _discount(item, new_price, old_price),
+        "priceScale": PRICE_SCALE_MAJOR,
         "store": clean_store_name(clean_text(item.get("CampaignName"))),
         "campaignId": campaign_id,
         "catalogId": clean_text(item.get("CatalogId")) or clean_text(catalog_id),
@@ -775,6 +775,8 @@ def map_impact_item(
     product.update(price_period_fields(product))
     product["newPrice"] = new_price
     product["oldPrice"] = old_price
+    product["discount"] = price_discount(new_price, old_price)
+    product["priceScale"] = PRICE_SCALE_MAJOR
     product["rating"] = 0
     product["reviewCount"] = 0
     product["soldCount"] = 0

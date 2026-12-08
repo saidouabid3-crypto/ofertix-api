@@ -212,6 +212,59 @@ def _route(monkeypatch):
     return product_routes
 
 
+def test_rebuild_merges_stored_cents_and_entities_without_deleting():
+    db = DB()
+    oppo = Doc("impact_38996_5011100430", {
+        **_product("OPPO", "OPPO Reno13 Pro 5G", "phones"),
+        "campaignId": "38996",
+        "catalogId": "26650",
+        "newPrice": 59900.0,
+        "oldPrice": 79900.0,
+        "discount": 80,
+        "currency": "EUR",
+        "description": "the buyer don&#039;t need to pay",
+    })
+    dhgate = Doc("impact_12108_1", {
+        **_product("DHgate", "Tractor", "garden"),
+        "campaignId": "12108",
+        "newPrice": 44193.97,
+        "currency": "USD",
+        "description": "the buyer don&#039;t need to pay",
+    })
+    revel = Doc("impact_46934_1", {
+        **_product("REVEL", "SEAT IBIZA", "automotive"),
+        "campaignId": "46934",
+        "newPrice": 304,
+        "oldPrice": 368,
+        "currency": "EUR",
+        "description": "304 EUR al mes",
+    })
+    db.products.extend([oppo, dhgate, revel])
+    listing.rebuild_products(db)
+
+    assert db.deletes == 0
+    assert len(db.products) == 3
+    assert oppo.to_dict()["newPrice"] == 59900.0
+    saved = db.saved[("products", "impact_38996_5011100430")]
+    assert saved["newPrice"] == 599.0
+    assert saved["oldPrice"] == 799.0
+    assert saved["discount"] == 25
+    assert saved["priceScale"] == "major"
+    assert "currency" not in saved
+    dh_saved = db.saved[("products", "impact_12108_1")]
+    assert dh_saved["description"] == "the buyer don't need to pay"
+    assert "newPrice" not in dh_saved
+    assert ("products", "impact_46934_1") not in db.saved or db.saved[("products", "impact_46934_1")].get("newPrice", 304) == 304
+
+    rows, _fresh = listing._memory.index()
+    by_id = {row["id"]: row for row in rows}
+    assert by_id["impact_38996_5011100430"]["newPrice"] == 599.0
+    assert by_id["impact_12108_1"]["newPrice"] == 44193.97
+    assert by_id["impact_12108_1"]["currency"] == "USD"
+    assert "&#" not in by_id["impact_12108_1"]["description"]
+    assert by_id["impact_46934_1"]["newPrice"] == 304
+
+
 def test_rebuild_keeps_every_store_and_does_not_delete(monkeypatch):
     db = _catalog()
     report = listing.rebuild_products(db)

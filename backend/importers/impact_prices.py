@@ -1,25 +1,27 @@
 """Price scale and text cleanup for Impact catalog rows.
 
-Partner catalog items expose CurrentPrice and OriginalPrice as strings of the
-selling price in Currency (major units). The published example is "719.10"
-USD. There is no minor-unit flag, and Money1–Money3 are custom fields, not a
-second price. Currency is never converted.
+Partner catalog items expose CurrentPrice and OriginalPrice as decimal
+strings in Currency (major units). The published example is "719.10".
+There is no minor-unit flag. Currency is never converted.
 
-One catalog does not follow that. OPPO ES (campaign 38996, catalog 26650)
-sends those two fields as integer minor units. The importer was storing the
-integers unchanged. Checked against the Spain shelf price:
+OPPO ES (campaign 38996, catalog 26650) puts the cent count in that same
+decimal field. The 8 Dec 2026 import stored Reno13 Pro at 59900.00 EUR
+and the 45W charger at 1490.00 EUR. Those strings are whole minor units
+written with a trailing ".00" (or ",00"). The previous check only divided
+a token made entirely of digits, so "59900" would have become 599.00 and
+"59900.00" was stored unchanged. A non-zero fraction on that catalog,
+such as "14.90", is already major units and is not divided.
 
-- SKU 5051100478 SUPERVOOC 45W charger: 1490 / 1990 -> 14.90 / 19.90 EUR
-- SKU 5011100436 Reno13 F 8+256: 27900 / 37900 -> 279.00 / 379.00 EUR
-  (official struck price 379.00 EUR)
-- SKU 5011100958 Find X10 Pro Max 12+512: 179900 -> 1,799.00 EUR
-- Find X10 12+512: 139900 from 149900 -> 1,399.00 from 1,499.00 EUR
+Other catalogs stay in major units, including whole amounts (REVEL
+campaign 46934, SEAT IBIZA 304 EUR a month) and large amounts (DHgate
+campaign 12108, 44193.97 EUR).
 
-Every sampled row in that catalog is a whole number. Other catalogs are left
-alone, including integer major units (REVEL campaign 46934, SEAT IBIZA 304
-EUR a month) and large decimals (DHgate campaign 12108, 44193.97 EUR).
-A decimal amount on the OPPO catalog, such as "14.90", is already major units
-and is not divided.
+Rows already saved the wrong way are corrected when they are served.
+priceScale "major" is written only after the selling price was divided, or
+when a previous pass already set it. An OPPO amount this pass leaves
+unchanged is not marked major, so a cent count that was not converted
+is not locked as euros. On this catalog a legacy whole number is still
+cents when it is 1490 or more and matches the cent pattern below.
 """
 
 from __future__ import annotations
@@ -33,8 +35,25 @@ from utils.product_normalizer import clean_price, clean_text
 # Proven integer-cent catalogs. Match either id the item or its catalog carries.
 MINOR_UNIT_CAMPAIGNS = frozenset({"38996"})
 MINOR_UNIT_CATALOGS = frozenset({"26650"})
+PRICE_SCALE_MAJOR = "major"
 
-_INTEGER_AMOUNT = re.compile(r"^[0-9]+$")
+_ENTITY = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z]+);")
+_CAMPAIGN_IN_URL = re.compile(r"/(\d{4,6})(?=[/?#]|$)")
+_CATALOG_IN_URL = re.compile(r"APIG_(\d+)")
+
+# Text the app shows. Affiliate URLs and ids are not decoded.
+USER_TEXT_FIELDS = (
+    "name",
+    "title",
+    "fullTitle",
+    "description",
+    "promoTitle",
+    "brand",
+    "store",
+    "categoryName",
+    "categoryPath",
+    "discount_label",
+)
 
 
 def decode_catalog_text(value: Any, default: str = "") -> str:
@@ -52,20 +71,34 @@ def decode_catalog_text(value: Any, default: str = "") -> str:
     return re.sub(r"\s+", " ", text).strip() or default
 
 
-def _integer_amount(raw: Any) -> bool:
-    """True when the partner sent a whole number of minor units.
+def unescape_user_text(value: Any) -> Any:
+    """Decode entities in text the app already stored. Leave other strings as written."""
+    if not isinstance(value, str) or not _ENTITY.search(value):
+        return value
+    text = value
+    for _ in range(2):
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
 
-    "27900" and JSON 27900 count. "14.90" and "44193.97" do not. "1799.00"
-    has a decimal separator, so it is treated as major units.
+
+def _whole_amount(raw: Any) -> bool:
+    """True when the amount is a whole number of minor units.
+
+    "59900", 59900, 59900.0, "59900.00" and "59900,00" count. "14.90" and
+    "44193.97" do not. Impact types the field as a decimal string, and the
+    OPPO catalog sends cents as "59900.00", not as the bare integer "59900".
     """
     if isinstance(raw, bool) or raw is None:
         return False
-    if isinstance(raw, int):
-        return True
-    if isinstance(raw, float):
-        return raw.is_integer()
-    text = str(raw).strip().replace(" ", "").replace("\u00a0", "")
-    return bool(_INTEGER_AMOUNT.fullmatch(text))
+    if isinstance(raw, str) and not any(ch.isdigit() for ch in raw):
+        return False
+    price = clean_price(raw)
+    if price <= 0:
+        return False
+    return abs(price - round(price)) <= 1e-6
 
 
 def uses_minor_units(*identifiers: Any) -> bool:
@@ -77,8 +110,133 @@ def uses_minor_units(*identifiers: Any) -> bool:
 
 
 def impact_amount(raw: Any, *identifiers: Any) -> float:
-    """Major-unit price. Divides by 100 only for proven integer-cent catalogs."""
+    """Major-unit price. Divides by 100 only for proven whole-cent catalogs."""
     price = clean_price(raw)
-    if price <= 0 or not uses_minor_units(*identifiers) or not _integer_amount(raw):
+    if price <= 0 or not uses_minor_units(*identifiers) or not _whole_amount(raw):
         return price
     return round(price / 100.0, 2)
+
+
+def price_discount(new_price: float, old_price: float) -> int:
+    """Percent off, only when both amounts are real and old is higher.
+
+    A partner percentage, a rating, or a stored discount that does not match
+    these two amounts is not used. The same currency is assumed because a
+    product has one currency; this function does not convert.
+    """
+    if old_price > new_price > 0:
+        pct = int(round((old_price - new_price) / old_price * 100))
+        if 0 < pct < 100:
+            return pct
+    return 0
+
+
+def _identifiers(item: dict[str, Any]) -> list[Any]:
+    found: list[Any] = [
+        item.get("campaignId"),
+        item.get("catalogId"),
+        item.get("programId"),
+        item.get("CampaignId"),
+        item.get("CatalogId"),
+    ]
+    doc_id = str(item.get("id") or "")
+    if doc_id.startswith("impact_"):
+        parts = doc_id.split("_")
+        if len(parts) >= 2:
+            found.append(parts[1])
+    for key in ("affiliateUrl", "productUrl", "url"):
+        url = str(item.get(key) or "")
+        found.extend(_CAMPAIGN_IN_URL.findall(url))
+        found.extend(_CATALOG_IN_URL.findall(url))
+    return found
+
+
+def legacy_stored_cents(price: float) -> bool:
+    """True when an unflagged OPPO amount is still the cent count.
+
+    Corrected shelf prices from this catalog land below 1490, or in the
+    1000–1999 band without a 00 or 90 ending (1799, 1499). Dividing a
+    matching cent amount does not produce another match:
+    59900 → 599, 179900 → 1799, 1490 → 14.90, 7900 → 79, 200000 → 2000.
+    """
+    if price <= 0 or abs(price - round(price)) > 1e-6:
+        return False
+    amount = int(round(price))
+    if amount >= 10000:
+        return True
+    if amount < 1490:
+        return False
+    if amount % 100 == 90:
+        return True
+    return 7900 <= amount < 10000 and amount % 100 == 0
+
+
+def _scale_stored(price: float, *, minor: bool, scale: str) -> float:
+    if price <= 0:
+        return 0.0
+    if scale == PRICE_SCALE_MAJOR or not minor or not legacy_stored_cents(price):
+        return round(price, 2)
+    return round(price / 100.0, 2)
+
+
+def _was_converted(raw_price: float, corrected: float) -> bool:
+    """True when this pass divided a cent amount into major units."""
+    return raw_price > 0 and corrected > 0 and raw_price >= corrected * 50
+
+
+def present_stored_catalog(raw: dict[str, Any]) -> dict[str, Any]:
+    """Major-unit prices and decoded text for one stored or imported row.
+
+    Does not convert currency, invent a rating, or delete fields. A discount
+    is kept only when it is the gap between oldPrice and newPrice. priceScale
+    major is set only when this pass divided the selling price, or a previous
+    pass already did. An OPPO amount that is still the cent count is left
+    unmarked so it is not locked as corrected.
+    """
+    item = dict(raw)
+    minor = uses_minor_units(*_identifiers(item))
+    scale = clean_text(item.get("priceScale"))
+    raw_new = clean_price(item.get("newPrice") if item.get("newPrice") not in (None, "") else item.get("price"))
+    raw_old = clean_price(item.get("oldPrice"))
+    new = _scale_stored(raw_new, minor=minor, scale=scale)
+    old = _scale_stored(raw_old, minor=minor, scale=scale)
+    item["newPrice"] = new
+    if item.get("oldPrice") not in (None, ""):
+        item["oldPrice"] = old
+    if "price" in item:
+        item["price"] = new
+    item["discount"] = price_discount(new, old)
+    if scale == PRICE_SCALE_MAJOR or _was_converted(raw_new, new):
+        item["priceScale"] = PRICE_SCALE_MAJOR
+    for key in USER_TEXT_FIELDS:
+        if key not in item:
+            continue
+        decoded = unescape_user_text(item.get(key))
+        if decoded != item.get(key):
+            item[key] = decoded
+    return item
+
+
+def storage_patch(raw: dict[str, Any]) -> dict[str, Any]:
+    """Fields to merge onto an existing document. Empty when nothing is wrong."""
+    corrected = present_stored_catalog(raw)
+    patch: dict[str, Any] = {}
+    for key in ("newPrice", "oldPrice", "discount"):
+        if key not in corrected:
+            continue
+        if clean_price(corrected.get(key)) != clean_price(raw.get(key)):
+            patch[key] = corrected[key]
+    if (
+        corrected.get("priceScale") == PRICE_SCALE_MAJOR
+        and raw.get("priceScale") != PRICE_SCALE_MAJOR
+        and "newPrice" in patch
+    ):
+        patch["priceScale"] = PRICE_SCALE_MAJOR
+    for key in USER_TEXT_FIELDS:
+        if key not in raw or not isinstance(raw.get(key), str):
+            continue
+        if corrected.get(key) != raw.get(key):
+            patch[key] = corrected[key]
+    if "price" in raw and "newPrice" in patch:
+        patch["price"] = patch["newPrice"]
+    return patch

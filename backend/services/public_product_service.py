@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from importers.impact_prices import present_stored_catalog
 from utils.market_filter import item_available_for_country, normalize_item_market_fields
 from utils.product_standard import normalize_product
 
@@ -52,10 +53,16 @@ def secure_image_fields(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def prepare_public_product(raw: dict[str, Any], market: str) -> dict[str, Any]:
-    """Normalize display fields without overwriting stored catalog decisions."""
+    """Normalize display fields without overwriting stored catalog decisions.
+
+    Prices already stored as cents, and HTML entities already stored in
+    titles or descriptions, are corrected here so a capped import cannot
+    leave the app showing them.
+    """
     source = dict(raw)
+    presented = present_stored_catalog(source)
     item = normalize_product(
-        normalize_item_market_fields(dict(source), fallback_country=market),
+        normalize_item_market_fields(presented, fallback_country=market),
         fallback_country=market,
     )
     for key in _PRESERVED_CATALOG_FIELDS:
