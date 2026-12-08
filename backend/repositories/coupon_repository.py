@@ -110,15 +110,20 @@ class CouponRepository:
         return self._normalize(data)
 
     def _normalize(self, data: dict) -> dict:
-        data['title'] = str(data.get('title') or '').strip()
-        data['store'] = str(data.get('store') or '').strip()
+        from importers.impact_prices import unescape_user_text
+
+        data['title'] = unescape_user_text(str(data.get('title') or '').strip())
+        data['store'] = unescape_user_text(str(data.get('store') or '').strip())
         code = _as_text(data.get('code'))
         # A deal with only a tracking link is still a deal. Do not invent a code.
         data['code'] = code
-        data['description'] = str(data.get('description') or '')
+        data['description'] = unescape_user_text(str(data.get('description') or ''))
         from services.coupon_labels import normalize_discount_label
 
-        data['discount_label'] = normalize_discount_label(data.get('discount_label'), data.get('source'))
+        data['discount_label'] = normalize_discount_label(
+            unescape_user_text(data.get('discount_label')),
+            data.get('source'),
+        )
         data['source_url'] = _as_text(data.get('source_url'))
         data['expires_at'] = _as_text(data.get('expires_at'))
         data['created_at'] = _as_text(data.get('created_at')) or _as_text(data.get('updated_at'))

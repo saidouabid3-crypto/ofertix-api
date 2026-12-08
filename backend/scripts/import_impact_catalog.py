@@ -34,10 +34,12 @@ UNAVAILABLE_STOCK = {
 
 try:
     from core.elite_categories import classify_elite_category, map_to_elite_category
+    from importers.impact_prices import PRICE_SCALE_MAJOR, impact_amount, price_discount
     from utils.product_standard import product_fingerprint, score_product
 except ModuleNotFoundError:
     sys.path.insert(0, str(BASE_DIR))
     from core.elite_categories import classify_elite_category, map_to_elite_category
+    from importers.impact_prices import PRICE_SCALE_MAJOR, impact_amount, price_discount
     from utils.product_standard import product_fingerprint, score_product
 
 
@@ -376,8 +378,13 @@ def build_impact_product(row: dict[str, Any]) -> tuple[str | None, dict[str, Any
         first_present(row, "Image Url", "Image URL", "Image"),
         first_present(row, "Additional ImageUrls", "Additional Image URLs", "ImageUrls"),
     )
+    catalog_id = first_present(row, "Catalog Id", "Catalog ID", "CatalogId")
     current_price = normalize_price(first_present(row, "Current Price", "Price", "Sale Price"))
     original_price = normalize_price(first_present(row, "Original Price", "Was Price", "List Price"))
+    if current_price is not None:
+        current_price = impact_amount(current_price, program_id, catalog_id)
+    if original_price is not None:
+        original_price = impact_amount(original_price, program_id, catalog_id)
     currency = normalize_currency(first_present(row, "Currency", "Price Currency"))
     stock = first_present(row, "Stock Availability", "Availability")
 
@@ -412,11 +419,8 @@ def build_impact_product(row: dict[str, Any]) -> tuple[str | None, dict[str, Any
     )
     category = map_to_elite_category(category)
 
-    discount = normalize_int(first_present(row, "Discount Percentage", "Discount"))
-    if (not discount or discount <= 0) and original_price and original_price > current_price:
-        discount = int(round(((original_price - current_price) / original_price) * 100))
-    if not discount or discount <= 0 or discount > 95:
-        discount = 0
+    # A stored percentage is not a discount unless the two prices produce it.
+    discount = price_discount(current_price or 0, original_price or 0)
 
     doc_id = stable_impact_doc_id(program_id, source_id or affiliate_url, affiliate_url)
     now = utc_now()
@@ -426,7 +430,8 @@ def build_impact_product(row: dict[str, Any]) -> tuple[str | None, dict[str, Any
         "sku": sku,
         "programId": program_id,
         "programName": program_name,
-        "catalogId": first_present(row, "Catalog Id"),
+        "catalogId": catalog_id,
+        "priceScale": PRICE_SCALE_MAJOR,
         "name": short_name(title),
         "fullTitle": title,
         "description": first_present(row, "Description", "Bullets") or title,

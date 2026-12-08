@@ -1678,7 +1678,7 @@ def test_csv_impact_feed_uses_the_same_price_and_entity_rules():
 
 
 def test_home_feed_preparation_keeps_a_corrected_impact_price():
-    """/home-feed reads stored name and newPrice. It does not scale them."""
+    """A shelf price that is already in euros stays in euros on the way out."""
     from services.public_product_service import prepare_public_product
 
     item = prepare_public_product(
@@ -1709,6 +1709,277 @@ def test_home_feed_preparation_keeps_a_corrected_impact_price():
     assert item["currency"] == "EUR"
     assert item["name"] == "OPPO Reno13 F 5G"
     assert "&#" not in item["description"]
+
+
+def _served(overrides: dict) -> dict:
+    from services.public_product_service import prepare_public_product
+
+    raw = {
+        "id": "impact_38996_5011100430",
+        "name": "OPPO Reno13 Pro 5G",
+        "fullTitle": "OPPO Reno13 Pro 5G",
+        "description": "the buyer don&#039;t need to pay",
+        "image": "https://cdn.example/reno.jpg",
+        "newPrice": 59900.0,
+        "oldPrice": 79900.0,
+        "discount": 80,
+        "currency": "EUR",
+        "currencyCode": "EUR",
+        "store": "OPPO",
+        "source": "impact_api",
+        "campaignId": "38996",
+        "catalogId": "26650",
+        "status": "active",
+        "visibleToUsers": True,
+        "countryCode": "es",
+        "country": "es",
+        "shipsTo": ["es"],
+        "availableCountries": ["es"],
+        "category": "phones",
+        "categoryGroup": "phones",
+        "categoryConfidence": 0.9,
+        "rating": 0,
+        "reviewCount": 0,
+    }
+    raw.update(overrides)
+    return prepare_public_product(raw, "es")
+
+
+def test_decimal_cent_strings_are_divided_only_for_the_oppo_catalog():
+    """The live 8 Dec import stored 59900.00 because the amount was not a bare integer.
+
+    Impact types CurrentPrice as a decimal string. OPPO sends cents as
+    "59900.00" / "1490.00". "14.90" on that catalog is already euros.
+    """
+    now = "2026-12-08T05:30:48+00:00"
+    reno = map_impact_item(
+        _item(
+            40,
+            CampaignId="38996",
+            CampaignName="OPPO ES",
+            CatalogId="26650",
+            CatalogItemId="5011100430",
+            Name="OPPO Reno13 Pro 5G",
+            CurrentPrice="59900.00",
+            OriginalPrice="79900.00",
+            DiscountPercentage="80",
+            Currency="EUR",
+        ),
+        market=_spain_market(),
+        catalog_id="26650",
+        now=now,
+        run_id="run-live",
+        catalog_currency="EUR",
+    )
+    assert reno is not None
+    assert reno[1]["newPrice"] == 599.0
+    assert reno[1]["oldPrice"] == 799.0
+    assert reno[1]["discount"] == 25
+    assert reno[1]["currency"] == "EUR"
+    assert reno[1]["priceScale"] == "major"
+
+    charger = map_impact_item(
+        _item(
+            41,
+            CampaignId="38996",
+            CatalogId="26650",
+            CurrentPrice="1490,00",
+            OriginalPrice="1990.00",
+            DiscountPercentage="",
+            Currency="EUR",
+        ),
+        market=_spain_market(),
+        catalog_id="26650",
+        now=now,
+        run_id="run-live",
+        catalog_currency="EUR",
+    )
+    assert charger is not None
+    assert charger[1]["newPrice"] == 14.9
+    assert charger[1]["oldPrice"] == 19.9
+    assert charger[1]["currency"] == "EUR"
+
+    already = map_impact_item(
+        _item(
+            42,
+            CampaignId="38996",
+            CatalogId="26650",
+            CurrentPrice="14.90",
+            OriginalPrice="19.90",
+            DiscountPercentage="50",
+            Currency="EUR",
+        ),
+        market=_spain_market(),
+        catalog_id="26650",
+        now=now,
+        run_id="run-live",
+        catalog_currency="EUR",
+    )
+    assert already is not None
+    assert already[1]["newPrice"] == 14.9
+    assert already[1]["oldPrice"] == 19.9
+    assert already[1]["discount"] == 25
+
+    mismatched = map_impact_item(
+        _item(
+            43,
+            CurrentPrice="80",
+            OriginalPrice="100",
+            DiscountPercentage="50",
+            Currency="EUR",
+        ),
+        market=_spain_market(),
+        catalog_id="55",
+        now=now,
+        run_id="run-live",
+    )
+    assert mismatched is not None
+    assert mismatched[1]["newPrice"] == 80
+    assert mismatched[1]["discount"] == 20
+
+
+def test_stored_cent_rows_and_html_entities_are_corrected_when_served():
+    """/products, /home-feed, search, and detail all call prepare_public_product."""
+    from services.public_product_service import is_usable_public_product, prepare_public_product
+
+    reno = _served({})
+    assert is_usable_public_product(reno, "es") is True
+    assert reno["newPrice"] == 599.0
+    assert reno["oldPrice"] == 799.0
+    assert reno["discount"] == 25
+    assert reno["currency"] == "EUR"
+    assert reno["priceScale"] == "major"
+    assert reno["description"] == "the buyer don't need to pay"
+    assert "&#" not in reno["description"]
+    assert reno["rating"] == 0
+
+    again = prepare_public_product(reno, "es")
+    assert again["newPrice"] == 599.0
+    assert again["oldPrice"] == 799.0
+
+    charger = _served({
+        "id": "impact_38996_5051100478",
+        "name": "OPPO SUPERVOOC 45W Charger",
+        "fullTitle": "OPPO SUPERVOOC 45W Charger",
+        "newPrice": 1490.0,
+        "oldPrice": 1990.0,
+        "description": "45W",
+    })
+    assert charger["newPrice"] == 14.9
+    assert charger["oldPrice"] == 19.9
+
+    earbuds = _served({"newPrice": 7900.0, "oldPrice": 0, "description": "Enco"})
+    assert earbuds["newPrice"] == 79.0
+    assert earbuds["discount"] == 0
+
+    flagship = _served({"newPrice": 179900.0, "oldPrice": 0, "description": "Find X10"})
+    assert flagship["newPrice"] == 1799.0
+    kept = _served({
+        "newPrice": 1799.0,
+        "oldPrice": 0,
+        "priceScale": "major",
+        "description": "Find X10",
+        "discount": 0,
+    })
+    assert kept["newPrice"] == 1799.0
+
+    from_url = _served({
+        "campaignId": "",
+        "catalogId": "",
+        "affiliateUrl": "https://oppoes.pxf.io/c/7309125/3254208/38996?prodsku=1&intsrc=APIG_26650",
+        "description": "Phone",
+    })
+    assert from_url["newPrice"] == 599.0
+
+    from_id = _served({
+        "id": "impact_38996_5011100430",
+        "campaignId": "",
+        "catalogId": "",
+        "affiliateUrl": "https://shop.example/item",
+        "description": "Phone",
+    })
+    assert from_id["newPrice"] == 599.0
+
+    revel = _served({
+        "id": "impact_46934_ibiza",
+        "name": "SEAT IBIZA",
+        "fullTitle": "SEAT IBIZA",
+        "description": "Suscripcion al mes",
+        "store": "REVEL",
+        "campaignId": "46934",
+        "catalogId": "revel-es",
+        "newPrice": 304,
+        "oldPrice": 368,
+        "discount": 90,
+        "category": "automotive",
+        "categoryGroup": "automotive",
+    })
+    assert revel["newPrice"] == 304
+    assert revel["oldPrice"] == 368
+    assert revel["currency"] == "EUR"
+    assert revel["discount"] == 17
+    assert revel["priceType"] == "monthly"
+    assert revel["pricePeriod"] == "month"
+
+    tractor = _served({
+        "id": "impact_12108_tractor",
+        "name": "High end 1404 agricultural tractor",
+        "fullTitle": "High end 1404 agricultural tractor",
+        "description": "the buyer don&#039;t need to pay",
+        "store": "DHgate",
+        "campaignId": "12108",
+        "catalogId": "dhgate",
+        "newPrice": 44193.97,
+        "oldPrice": 0,
+        "discount": 40,
+        "currency": "USD",
+        "currencyCode": "USD",
+        "category": "garden",
+        "categoryGroup": "garden",
+    })
+    assert tractor["newPrice"] == 44193.97
+    assert tractor["currency"] == "USD"
+    assert tractor["discount"] == 0
+    assert tractor["description"] == "the buyer don't need to pay"
+
+    large = _served({
+        "id": "impact_12108_bulk",
+        "name": "Bulk order",
+        "fullTitle": "Bulk order",
+        "description": "Bulk",
+        "store": "DHgate",
+        "campaignId": "12108",
+        "catalogId": "dhgate",
+        "newPrice": 50000,
+        "oldPrice": 0,
+        "discount": 15,
+        "currency": "USD",
+        "currencyCode": "USD",
+        "category": "general",
+        "categoryGroup": "general",
+    })
+    assert large["newPrice"] == 50000
+    assert large["currency"] == "USD"
+    assert large["discount"] == 0
+
+
+def test_coupon_text_is_unescaped_for_the_app():
+    from repositories.coupon_repository import CouponRepository
+
+    repo = CouponRepository.__new__(CouponRepository)
+    coupon = repo._normalize({
+        "title": "10% off Women&#039;s",
+        "store": "DHgate",
+        "description": "the buyer don&#039;t need to pay &amp; ship",
+        "discount_label": "Women&#039;s",
+        "source": "impact",
+        "code": None,
+    })
+    assert coupon["title"] == "10% off Women's"
+    assert coupon["description"] == "the buyer don't need to pay & ship"
+    assert "&#" not in coupon["title"]
+    assert "&#" not in coupon["description"]
+    assert coupon["code"] is None
 
 
 def test_catalog_priority_env_can_put_usd_first():

@@ -7,9 +7,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 
 from core.firebase import db
-from importers.impact_prices import decode_catalog_text, impact_amount
+from importers.impact_prices import (
+    PRICE_SCALE_MAJOR,
+    decode_catalog_text,
+    impact_amount,
+    price_discount,
+)
 from utils.product_normalizer import (
-    clean_int,
     clean_price,
     clean_text,
     normalize_product,
@@ -74,7 +78,9 @@ def build_impact_product(row: dict) -> dict | None:
 
     new_price = impact_amount(row.get("Current Price"), program_id, catalog_id)
     old_price = impact_amount(row.get("Original Price"), program_id, catalog_id)
-    discount = clean_int(row.get("Discount Percentage"))
+    if old_price <= new_price:
+        old_price = 0.0
+    discount = price_discount(new_price, old_price)
 
     category_name = clean_text(row.get("Category Name"))
     category_path = clean_text(row.get("Category Path"))
@@ -97,6 +103,7 @@ def build_impact_product(row: dict) -> dict | None:
         "newPrice": new_price,
         "oldPrice": old_price,
         "discount": discount,
+        "priceScale": PRICE_SCALE_MAJOR,
         "currency": currency,
         "store": store,
         "source": "impact",
