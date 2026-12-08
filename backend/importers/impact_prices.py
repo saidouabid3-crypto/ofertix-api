@@ -17,12 +17,11 @@ campaign 46934, SEAT IBIZA 304 EUR a month) and large amounts (DHgate
 campaign 12108, 44193.97 EUR).
 
 Rows already saved the wrong way are corrected when they are served.
-priceScale "major" means the stored number is already in major units, so
-a corrected 1799 EUR flagship is not divided again. Legacy rows have no
-flag. On this catalog a legacy whole number is still cents when it is
-1490 or more and matches the cent pattern below. The result of that
-division is not itself a cent pattern, so applying it twice is stable
-even if the flag was dropped.
+priceScale "major" is written only after the selling price was divided, or
+when a previous pass already set it. An OPPO amount this pass leaves
+unchanged is not marked major, so a cent count that was not converted
+is not locked as euros. On this catalog a legacy whole number is still
+cents when it is 1490 or more and matches the cent pattern below.
 """
 
 from __future__ import annotations
@@ -180,30 +179,34 @@ def _scale_stored(price: float, *, minor: bool, scale: str) -> float:
     return round(price / 100.0, 2)
 
 
+def _was_converted(raw_price: float, corrected: float) -> bool:
+    """True when this pass divided a cent amount into major units."""
+    return raw_price > 0 and corrected > 0 and raw_price >= corrected * 50
+
+
 def present_stored_catalog(raw: dict[str, Any]) -> dict[str, Any]:
     """Major-unit prices and decoded text for one stored or imported row.
 
     Does not convert currency, invent a rating, or delete fields. A discount
-    is kept only when it is the gap between oldPrice and newPrice. A minor-unit
-    catalog is marked priceScale major on the way out so the corrected amount
-    is not divided again.
+    is kept only when it is the gap between oldPrice and newPrice. priceScale
+    major is set only when this pass divided the selling price, or a previous
+    pass already did. An OPPO amount that is still the cent count is left
+    unmarked so it is not locked as corrected.
     """
     item = dict(raw)
     minor = uses_minor_units(*_identifiers(item))
     scale = clean_text(item.get("priceScale"))
-    new = _scale_stored(
-        clean_price(item.get("newPrice") if item.get("newPrice") not in (None, "") else item.get("price")),
-        minor=minor,
-        scale=scale,
-    )
-    old = _scale_stored(clean_price(item.get("oldPrice")), minor=minor, scale=scale)
+    raw_new = clean_price(item.get("newPrice") if item.get("newPrice") not in (None, "") else item.get("price"))
+    raw_old = clean_price(item.get("oldPrice"))
+    new = _scale_stored(raw_new, minor=minor, scale=scale)
+    old = _scale_stored(raw_old, minor=minor, scale=scale)
     item["newPrice"] = new
     if item.get("oldPrice") not in (None, ""):
         item["oldPrice"] = old
     if "price" in item:
         item["price"] = new
     item["discount"] = price_discount(new, old)
-    if minor:
+    if scale == PRICE_SCALE_MAJOR or _was_converted(raw_new, new):
         item["priceScale"] = PRICE_SCALE_MAJOR
     for key in USER_TEXT_FIELDS:
         if key not in item:
@@ -223,11 +226,12 @@ def storage_patch(raw: dict[str, Any]) -> dict[str, Any]:
             continue
         if clean_price(corrected.get(key)) != clean_price(raw.get(key)):
             patch[key] = corrected[key]
-    if corrected.get("priceScale") and corrected.get("priceScale") != raw.get("priceScale"):
-        # Lock the scale only together with a price correction, or when this
-        # catalog's current amount is already major and still unmarked.
-        if patch or uses_minor_units(*_identifiers(raw)):
-            patch["priceScale"] = corrected["priceScale"]
+    if (
+        corrected.get("priceScale") == PRICE_SCALE_MAJOR
+        and raw.get("priceScale") != PRICE_SCALE_MAJOR
+        and "newPrice" in patch
+    ):
+        patch["priceScale"] = PRICE_SCALE_MAJOR
     for key in USER_TEXT_FIELDS:
         if key not in raw or not isinstance(raw.get(key), str):
             continue

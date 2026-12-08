@@ -1963,6 +1963,278 @@ def test_stored_cent_rows_and_html_entities_are_corrected_when_served():
     assert large["discount"] == 0
 
 
+def test_warranty_and_annual_prices_are_not_labeled_monthly():
+    """The amount is monthly only when that amount is the monthly charge."""
+    from services.public_product_service import prepare_public_product
+
+    panel = prepare_public_product(
+        {
+            "id": "impact_12108_1005588417420259328",
+            "name": "Lcd Display Panels for Huawei Mate 20 Pro LYA",
+            "fullTitle": "Lcd Display Panels for Huawei Mate 20 Pro LYA",
+            "description": (
+                "product material : glass product size :6.39 inch product color : black "
+                "quality warranty: 6 months; the screen don&#039;t come with frame"
+            ),
+            "image": "https://cdn.example/panel.jpg",
+            "newPrice": 94.8,
+            "oldPrice": 0,
+            "currency": "USD",
+            "store": "DHgate",
+            "campaignId": "12108",
+            "source": "impact_api",
+            "status": "active",
+            "visibleToUsers": True,
+            "countryCode": "es",
+            "country": "es",
+            "shipsTo": ["es"],
+            "availableCountries": ["es"],
+            "category": "phones",
+            "categoryGroup": "phones",
+            "categoryConfidence": 0.9,
+            "priceType": "monthly",
+            "pricePeriod": "month",
+        },
+        "es",
+    )
+    assert panel["newPrice"] == 94.8
+    assert panel["currency"] == "USD"
+    assert panel["priceType"] is None
+    assert panel["pricePeriod"] is None
+    assert "&#" not in panel["description"]
+
+    plus_annual = prepare_public_product(
+        {
+            "id": "impact_44028_Plus-Annual",
+            "name": "Mulerun Plus (Annual)",
+            "fullTitle": "Mulerun Plus (Annual)",
+            "description": "Billed annually at $16/month. 150 daily trial credits; 2,000 paid credits per month",
+            "image": "https://cdn.example/plus.jpg",
+            "newPrice": 192,
+            "oldPrice": 0,
+            "currency": "USD",
+            "store": "MuleRun",
+            "campaignId": "44028",
+            "source": "impact_api",
+            "status": "active",
+            "visibleToUsers": True,
+            "countryCode": "es",
+            "country": "es",
+            "shipsTo": ["es"],
+            "availableCountries": ["es"],
+            "category": "general",
+            "categoryGroup": "electronics",
+            "categoryConfidence": 0.9,
+        },
+        "es",
+    )
+    assert plus_annual["newPrice"] == 192
+    assert plus_annual["currency"] == "USD"
+    assert plus_annual["priceType"] is None
+    assert plus_annual["pricePeriod"] is None
+
+    pro_annual = prepare_public_product(
+        {
+            **plus_annual,
+            "id": "impact_44028_Pro-Annual",
+            "name": "Mulerun Pro (Annual)",
+            "fullTitle": "Mulerun Pro (Annual)",
+            "description": "Billed annually at $160/month. 150 daily trial credits; 20,000 paid credits per month",
+            "newPrice": 1920,
+            "currency": "USD",
+            "currencyCode": "USD",
+            "store": "MuleRun",
+            "campaignId": "44028",
+            "priceType": "monthly",
+            "pricePeriod": "month",
+        },
+        "es",
+    )
+    assert pro_annual["newPrice"] == 1920
+    assert pro_annual["currency"] == "USD"
+    assert pro_annual["priceType"] is None
+    assert pro_annual["pricePeriod"] is None
+
+    plus_monthly = prepare_public_product(
+        {
+            **plus_annual,
+            "id": "impact_44028_Plus-Monthly",
+            "name": "Mulerun Plus (Monthly)",
+            "fullTitle": "Mulerun Plus (Monthly)",
+            "description": "150 daily trial credits; 2,000 paid credits per month",
+            "newPrice": 20,
+            "currency": "USD",
+            "store": "MuleRun",
+            "campaignId": "44028",
+        },
+        "es",
+    )
+    assert plus_monthly["newPrice"] == 20
+    assert plus_monthly["priceType"] == "monthly"
+    assert plus_monthly["pricePeriod"] == "month"
+
+    credits_only = prepare_public_product(
+        {
+            **plus_annual,
+            "id": "impact_44028_credits",
+            "name": "Mulerun Credits Top",
+            "fullTitle": "Mulerun Credits Top",
+            "description": "2,000 paid credits per month. No upper limit",
+            "newPrice": 10,
+            "currency": "USD",
+            "store": "MuleRun",
+            "campaignId": "44028",
+        },
+        "es",
+    )
+    assert credits_only["newPrice"] == 10
+    assert credits_only["priceType"] is None
+    assert credits_only["pricePeriod"] is None
+
+    pro_monthly = prepare_public_product(
+        {
+            **plus_annual,
+            "id": "impact_44028_Pro-Monthly",
+            "name": "Mulerun Pro (Monthly)",
+            "fullTitle": "Mulerun Pro (Monthly)",
+            "description": "150 daily trial credits; 20,000 paid credits per month",
+            "newPrice": 200,
+            "currency": "USD",
+            "store": "MuleRun",
+            "campaignId": "44028",
+            "priceType": None,
+            "pricePeriod": None,
+        },
+        "es",
+    )
+    assert pro_monthly["newPrice"] == 200
+    assert pro_monthly["currency"] == "USD"
+    assert pro_monthly["priceType"] == "monthly"
+    assert pro_monthly["pricePeriod"] == "month"
+
+    def _one_time(name: str, description: str, price: float, store: str, campaign: str) -> dict:
+        return prepare_public_product(
+            {
+                "id": f"impact_{campaign}_scan",
+                "name": name,
+                "fullTitle": name,
+                "description": description,
+                "image": "https://cdn.example/item.jpg",
+                "newPrice": price,
+                "oldPrice": 0,
+                "currency": "USD",
+                "store": store,
+                "campaignId": campaign,
+                "source": "impact_api",
+                "status": "active",
+                "visibleToUsers": True,
+                "countryCode": "es",
+                "country": "es",
+                "shipsTo": ["es"],
+                "availableCountries": ["es"],
+                "category": "fashion",
+                "categoryGroup": "fashion",
+                "categoryConfidence": 0.9,
+                "priceType": "monthly",
+                "pricePeriod": "month",
+            },
+            "es",
+        )
+
+    badge = _one_time(
+        "Lumibricks Birthday Badge",
+        "A gift for the birthday month",
+        9.99,
+        "Lumibricks",
+        "18359",
+    )
+    assert badge["newPrice"] == 9.99
+    assert badge["currency"] == "USD"
+    assert badge["priceType"] is None
+    assert badge["pricePeriod"] is None
+
+    for name, description in (
+        ("K1085 shawl", "Soft layer for the warmer months"),
+        ("K1345 scarf", "Light wrap for the colder months"),
+        ("K1400 shawl", "Worn through the winter months"),
+        ("WOZK sweater", "Layer for the autumn and winter months"),
+    ):
+        row = _one_time(name, description, 18.5, "DHgate", "12108")
+        assert row["newPrice"] == 18.5
+        assert row["currency"] == "USD"
+        assert row["priceType"] is None, name
+        assert row["pricePeriod"] is None, name
+
+    for name, price in (
+        ("Citroen C3 Aircross", 386),
+        ("Hyundai Santa Fe", 698),
+    ):
+        car = prepare_public_product(
+            {
+                "id": f"impact_46934_{name}",
+                "name": name,
+                "fullTitle": name,
+                "description": "Car subscription. Warranty: 6 months.",
+                "image": "https://cdn.example/car.jpg",
+                "newPrice": price,
+                "oldPrice": 0,
+                "currency": "EUR",
+                "store": "REVEL",
+                "campaignId": "46934",
+                "source": "impact_api",
+                "status": "active",
+                "visibleToUsers": True,
+                "countryCode": "es",
+                "country": "es",
+                "shipsTo": ["es"],
+                "availableCountries": ["es"],
+                "category": "automotive",
+                "categoryGroup": "automotive",
+                "categoryConfidence": 0.9,
+            },
+            "es",
+        )
+        assert car["newPrice"] == price
+        assert car["currency"] == "EUR"
+        assert car["priceType"] == "monthly"
+        assert car["pricePeriod"] == "month"
+
+
+def test_unconverted_oppo_cents_are_not_locked_as_major():
+    from importers.impact_prices import present_stored_catalog, storage_patch
+
+    missed = {
+        "id": "impact_38996_missed",
+        "campaignId": "38996",
+        "catalogId": "26650",
+        "store": "OPPO",
+        "newPrice": 2000,
+        "oldPrice": 0,
+        "currency": "EUR",
+        "description": "the buyer don&#039;t need to pay",
+    }
+    served = present_stored_catalog(missed)
+    assert served["newPrice"] == 2000
+    assert served.get("priceScale") != "major"
+    patch = storage_patch(missed)
+    assert "priceScale" not in patch
+    assert "newPrice" not in patch
+    assert patch["description"] == "the buyer don't need to pay"
+
+    shelf = present_stored_catalog({**missed, "newPrice": 1799, "description": "Find X10"})
+    assert shelf["newPrice"] == 1799
+    assert shelf.get("priceScale") != "major"
+    assert "priceScale" not in storage_patch({**missed, "newPrice": 1799, "description": "Find X10"})
+
+    converted = present_stored_catalog({**missed, "newPrice": 59900, "oldPrice": 79900, "description": "Phone"})
+    assert converted["newPrice"] == 599
+    assert converted["oldPrice"] == 799
+    assert converted["priceScale"] == "major"
+    written = storage_patch({**missed, "newPrice": 59900, "oldPrice": 79900, "description": "Phone"})
+    assert written["newPrice"] == 599
+    assert written["priceScale"] == "major"
+
+
 def test_coupon_text_is_unescaped_for_the_app():
     from repositories.coupon_repository import CouponRepository
 
