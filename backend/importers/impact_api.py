@@ -33,6 +33,7 @@ from importers.impact_prices import (
     impact_amount,
     price_discount,
 )
+from services.offer_comparison import canonical_gtin
 from utils.price_period import price_period_fields
 from utils.product_normalizer import clean_text
 from utils.product_standard import normalize_product
@@ -62,6 +63,10 @@ STATUS_DOC = "impact_import"
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_MAX_ITEMS = 2000  # global ceiling per run
 DEFAULT_MAX_ITEMS_PER_CATALOG = 200
+PRODIRECT_ES_CAMPAIGN = "27940"
+PRODIRECT_ES_CATALOG = "39300"
+PRODIRECT_ITEMS_PER_RUN = 800
+PRODIRECT_CURSOR_DOC = "prodirect_es_catalog_cursor"
 INDEX_COLLECTION = "import_state"
 GET_ALL_CHUNK = 100
 DEFAULT_TARGET_COUNTRY = "es"
@@ -533,6 +538,11 @@ def classify_campaign(campaign: dict[str, Any], settings: ImpactSettings) -> Mar
         return _decision("global", ships, explicitly_global=True, allowlisted=allowlisted)
     if codes == [target]:
         return _decision(target, [target], explicitly_global=False, allowlisted=allowlisted)
+    # The joined ProDirect Spain program and its own ES storefront were
+    # verified independently. Its active program may omit ShippingRegions.
+    # Do not use this proof to override an explicitly non-Spain region.
+    if campaign_id == PRODIRECT_ES_CAMPAIGN and target == "es" and parsed is None:
+        return _decision("es", ["es"], explicitly_global=False, allowlisted=True)
     if not allowlisted:
         return None
     if codes:
@@ -645,6 +655,18 @@ def _normalize_offline(draft: dict[str, Any]) -> dict[str, Any]:
     return asyncio.run(_run())
 
 
+def _exact_gtin(item: dict[str, Any]) -> str | None:
+    values = {
+        valid for key in ("Gtin", "GTIN", "EAN", "Ean", "EAN13", "UPC", "Upc")
+        if (valid := canonical_gtin(item.get(key))) is not None
+    }
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def _prodirect_feed(campaign_id: str, catalog_id: str, country: str) -> bool:
+    return campaign_id == PRODIRECT_ES_CAMPAIGN and catalog_id == PRODIRECT_ES_CATALOG and country == "es"
+
+
 def map_impact_item(
     item: dict[str, Any],
     *,
@@ -662,10 +684,29 @@ def map_impact_item(
     catalog_item_id = clean_text(item.get("CatalogItemId"))
     if not campaign_id or not catalog_item_id:
         return None
+    prodirect = _prodirect_feed(campaign_id, clean_text(catalog_id), market.country_code)
+    if campaign_id == PRODIRECT_ES_CAMPAIGN and not prodirect:
+        return None
+    gtin = _exact_gtin(item)
+    if prodirect:
+        # Some feeds send SKU-only rows, stale items or unlabelled prices.
+        # Neither an unrelated barcode nor a guessed EUR price is an offer.
+        declared = {
+            c for key in ("CurrencyCode", "Currency") if (c := resolve_currency(item.get(key)))
+        }
+        confirmed_currency = declared or {resolve_currency(catalog_currency)}
+        stock = re.sub(r"[^a-z]", "", str(item.get("StockAvailability") or "").lower())
+        if not gtin or confirmed_currency != {"EUR"} or stock not in {"y", "instock", "available", "true"}:
+            return None
 
     title = decode_catalog_text(item.get("Name"))
     affiliate_url = clean_text(item.get("Url"))
     images = [https_url(url) for url in _http_urls(item.get("ImageUrl"), item.get("AdditionalImageUrls"))]
+    if prodirect:
+        from services.prodirect_spain_catalog import _direct_link, _photo
+        images = [photo for img in images if (photo := _photo(img)) is not None]
+        if _direct_link(affiliate_url) is None:
+            return None
     # Campaign and catalog ids both count: the item and the parent catalog
     # carry them, and a row is scaled only when one of those ids is a proven
     # integer-cent catalog. The currency code is not changed.
@@ -678,7 +719,7 @@ def map_impact_item(
     if not title or not affiliate_url.startswith(("http://", "https://")) or not images or new_price <= 0:
         return None
 
-    original = impact_amount(item.get("OriginalPrice"), *price_ids)
+    original = 0 if prodirect else impact_amount(item.get("OriginalPrice"), *price_ids)
     old_price = original if original > new_price else 0.0
     category = clean_text(item.get("Category"))
     subcategory = clean_text(item.get("SubCategory"))
@@ -707,7 +748,7 @@ def map_impact_item(
         "brand": clean_text(item.get("Manufacturer")),
         "affiliateUrl": affiliate_url,
         "mobileAffiliateUrl": mobile if mobile.startswith(("http://", "https://")) else "",
-        "gtin": clean_text(item.get("Gtin")),
+        "gtin": gtin if prodirect else (gtin or clean_text(item.get("Gtin"))),
         "mpn": clean_text(item.get("Mpn")),
         "asin": clean_text(item.get("Asin")),
         "categoryName": category,
@@ -790,6 +831,13 @@ def map_impact_item(
     product["visibleToUsers"] = not expired
     product["publicVisible"] = not expired
     product["affiliateUrl"] = affiliate_url
+    if prodirect:
+        product["priceAccuracy"] = "estimated"
+        product["finalPriceInStore"] = True
+        product["priceType"] = "one_time"
+        product["oldPrice"] = 0.0
+        product["discount"] = 0
+        product["size"] = clean_text(item.get("Size"))[:24]
     return product["id"], product
 
 
@@ -950,8 +998,10 @@ class ImpactClient:
         path: str,
         list_key: str,
         params: dict[str, Any] | None = None,
+        *,
+        start_page: int = 1,
     ):
-        page = 1
+        page = max(1, start_page)
         while True:
             query = dict(params or {})
             query["Page"] = page
@@ -1172,6 +1222,9 @@ def order_catalog_work(
         return (
             0 if preferred else 1,
             0 if small else 1,
+            0 if _prodirect_feed(
+                clean_text(campaign.get("CampaignId")), clean_text(catalog.get("Id")), settings.target_country
+            ) else 1,
             _catalog_rank(catalog, settings.target_country),
             size,
         )
@@ -1386,9 +1439,14 @@ def run_impact_import(
             seen_by_campaign[campaign_id] = set()
             opened.append(campaign_id)
             for catalog in choose_catalogs(catalogs, market, settings):
-                planned.append((campaign, market, catalog))
+                if campaign_id == PRODIRECT_ES_CAMPAIGN:
+                    if not _prodirect_feed(campaign_id, clean_text(catalog.get("Id")), settings.target_country):
+                        continue
+                    planned.append((campaign, _decision("es", ["es"], explicitly_global=False, allowlisted=True), catalog))
+                else:
+                    planned.append((campaign, market, catalog))
 
-        incomplete: set[str] = set()
+        incomplete: set[str] = {cid for cid in opened if cid == PRODIRECT_ES_CAMPAIGN}
         for campaign, market, catalog in order_catalog_work(planned, settings):
             campaign_id = clean_text(campaign.get("CampaignId"))
             campaign_seen = seen_by_campaign[campaign_id]
@@ -1400,10 +1458,34 @@ def run_impact_import(
             catalog_id = clean_text(catalog.get("Id"))
             feed_updated = clean_text(catalog.get("DateLastUpdated")) or now
             catalog_seen = 0
+            pd = _prodirect_feed(campaign_id, catalog_id, market.country_code)
             per_catalog = max(1, settings.max_items_per_catalog)
+            cursor = None
+            first_page, first_skip = 1, 0
+            next_page, next_skip = 1, 0
+            if pd:
+                # The default cap used to reread the same first 200 variants.
+                # A private per-feed cursor advances only after writes succeed.
+                per_catalog = max(per_catalog, min(PRODIRECT_ITEMS_PER_RUN, settings.max_items))
+                if not dry_run and db is not None:
+                    cursor = db.collection(INDEX_COLLECTION).document(PRODIRECT_CURSOR_DOC)
+                    try:
+                        saved = cursor.get().to_dict() or {}
+                        if saved.get("pageSize") == settings.page_size:
+                            first_page = max(1, min(int(saved.get("page") or 1), 2000))
+                            first_skip = max(0, min(int(saved.get("skip") or 0), settings.page_size - 1))
+                    except Exception:
+                        logger.warning("ProDirect cursor unavailable; scanning from first page")
+                # A resumed slice must never expire items that were not in it.
+                incomplete.add(campaign_id)
             try:
-                item_pages = client.iter_pages(f"/Catalogs/{quote(catalog_id, safe='')}/Items", "Items")
-                for _page, _payload, items in item_pages:
+                item_pages = client.iter_pages(
+                    f"/Catalogs/{quote(catalog_id, safe='')}/Items", "Items", start_page=first_page
+                )
+                for page, page_payload, items in item_pages:
+                    raw_count = len(items)
+                    skip = min(first_skip, raw_count) if page == first_page else 0
+                    items = items[skip:]
                     if not full and seen >= settings.max_items:
                         capped = True
                         incomplete.add(campaign_id)
@@ -1432,6 +1514,8 @@ def run_impact_import(
                     counts["pages"] += 1
                     writer = _Writer(db, PRODUCTS) if (db is not None and not dry_run) else None
                     for item in chunk:
+                        if pd and not clean_text(item.get("CampaignId")):
+                            item = {**item, "CampaignId": campaign_id}
                         mapped = map_impact_item(
                             item,
                             market=market,
@@ -1462,6 +1546,20 @@ def run_impact_import(
                         counts["imported"] += 1
                     if writer is not None:
                         writer.flush()
+                    if cursor is not None:
+                        total_pages = _page_count(page_payload)
+                        if skip + len(chunk) < raw_count:
+                            next_page, next_skip = page, skip + len(chunk)
+                        elif not raw_count or (total_pages is not None and page >= total_pages) or (
+                            total_pages is None and raw_count < settings.page_size
+                        ):
+                            next_page, next_skip = 1, 0
+                        else:
+                            next_page, next_skip = page + 1, 0
+                        cursor.set({
+                            "page": next_page, "skip": next_skip,
+                            "pageSize": settings.page_size, "updatedAt": now,
+                        }, merge=False)
                     progress()
                     if not full and seen >= settings.max_items:
                         capped = True
