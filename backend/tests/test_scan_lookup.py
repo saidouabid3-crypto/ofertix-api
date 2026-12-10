@@ -52,9 +52,29 @@ def test_food_database_identification_is_not_a_zero_price_offer(monkeypatch):
 
 def test_unavailable_catalog_is_not_reported_as_no_matches(monkeypatch):
     monkeypatch.setattr(scan, "db", None)
+    monkeypatch.setattr(scan, "lookup_barcode", lambda _: None)
     app = FastAPI()
     app.include_router(scan.router)
     with TestClient(app) as client:
         response = client.post("/api/scan/product", json={"code": "3017620422003"})
     assert response.status_code == 503
     assert response.json()["code"] == "SCAN_CATALOG_UNAVAILABLE"
+
+
+def test_public_reference_remains_usable_without_catalog(monkeypatch):
+    monkeypatch.setattr(scan, "db", None)
+    monkeypatch.setattr(scan, "lookup_barcode", lambda _: {
+        "name": "Dimmer switch", "source": "Open Products Facts",
+        "sourceUrl": "https://world.openproductsfacts.org/product/8719514274617",
+        "newPrice": 1.99,
+    })
+    app = FastAPI()
+    app.include_router(scan.router)
+    with TestClient(app) as client:
+        response = client.post("/api/scan/product", json={"code": "8719514274617", "countryCode": "es"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["catalogAvailable"] is False
+    assert data["products"] == []
+    assert data["reference"]["name"] == "Dimmer switch"
+    assert "newPrice" not in data["reference"]

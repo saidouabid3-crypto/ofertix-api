@@ -119,19 +119,21 @@ async def scan_product(request: ScanRequest, http_request: Request) -> Any:
     currency = SUPPORTED_MARKETS.get(market, {}).get("currency", "EUR")
 
     try:
-        # Without a catalog connection, don't pretend there are no offers.
-        if db is None:
-            return localized_error_response(status_code=503, code="SCAN_CATALOG_UNAVAILABLE", message_id="scan_failed")
-        matches = await asyncio.to_thread(_catalog_matches, code, market)
+        catalog_available = db is not None
+        matches = await asyncio.to_thread(_catalog_matches, code, market) if catalog_available else []
         reference = None
         if not matches and _numeric_gtin(code):
             row = await asyncio.to_thread(lookup_barcode, code)
             if row:
                 reference = {key: row[key] for key in ("name", "brand", "source", "sourceUrl") if key in row}
+        # A public reference is useful during an outage, but never claim
+        # we checked local offers (or found none) if we could not query them.
+        if not catalog_available and reference is None:
+            return localized_error_response(status_code=503, code="SCAN_CATALOG_UNAVAILABLE", message_id="scan_failed")
         return ScanResponse(
             code=code, query=_best_query(matches[0]) if matches else code,
             country=market, currency=currency, count=len(matches), products=matches,
-            reference=reference,
+            reference=reference, catalogAvailable=catalog_available,
         )
     except Exception:
         logger.exception("Scan lookup failed")
