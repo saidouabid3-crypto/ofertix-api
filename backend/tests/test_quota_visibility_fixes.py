@@ -129,7 +129,7 @@ def test_products_route_lists_revel_with_store_filter(monkeypatch):
 
     raw = [
         {"id": f"impact_12108_{i:04d}", "store": "DHgate", "name": f"Phone {i}"} for i in range(300)
-    ] + [{"id": "impact_29999_1", "store": "REVEL", "name": "SEAT Ibiza"}]
+    ] + [{"id": "impact_29999_1", "store": "REVEL", "name": "SEAT Ibiza", "currency": "EUR"}]
     monkeypatch.setattr(product_routes, "db", object())
     monkeypatch.setattr(product_routes, "visible_products", lambda _db: [dict(r) for r in raw])
     monkeypatch.setattr(product_routes, "prepare_public_product", lambda r, m: dict(r))

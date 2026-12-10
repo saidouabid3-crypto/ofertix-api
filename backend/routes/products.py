@@ -45,6 +45,7 @@ class ProductSearchRequest(BaseModel):
     sort: str = Field(default="smart", max_length=32)
 
 SEARCH_RELEVANCE_VERSION = 2
+CATALOG_MARKET_CURRENCY_POLICY = "strict-es-v1"
 
 router = APIRouter()
 
@@ -138,14 +139,27 @@ def _load_catalog_rows(
     return _stream_products(read_limit)
 
 
+def _prepare_market_product(raw: dict, market: str) -> dict | None:
+    # Validate raw currency before normalization can supply a default. Use
+    # the same rule for search, listing and direct detail/deal-verdict URLs.
+    if market == "es" and not has_explicit_catalog_currency(raw, "EUR"):
+        return None
+    item = prepare_public_product(raw, market)
+    if not is_usable_public_product(item, market):
+        return None
+    if market == "es":
+        item["currency"] = "EUR"
+    return item
+
+
 async def _load_public_product(product_id: str, market: str) -> dict | None:
     """Load one product through the same public preparation as Product Details."""
     _require_catalog()
     config = await asyncio.to_thread(load_catalog_config)
 
     def _prepare(raw: dict) -> dict | None:
-        item = prepare_public_product(raw, market)
-        if not is_usable_public_product(item, market):
+        item = _prepare_market_product(raw, market)
+        if item is None:
             return None
         if not evaluate_public_product(item, config).get("visible", False):
             return None
@@ -181,8 +195,8 @@ def _build_products_response(
     seen: set[str] = set()
 
     for raw in raw_docs:
-        item = prepare_public_product(raw, market)
-        if not is_usable_public_product(item, market):
+        item = _prepare_market_product(raw, market)
+        if item is None:
             continue
         item_category = str(item.get("categoryGroup") or item.get("category") or "").lower()
         if category and category not in item_category and not category_matches(category, item_category):
@@ -240,6 +254,7 @@ async def get_products(
 
     key = catalog_cache.build_key(
         "products",
+        market_currency_policy=CATALOG_MARKET_CURRENCY_POLICY,
         country=market,
         page=page,
         limit=limit,
@@ -330,15 +345,9 @@ def _prepare_search_candidates(raw_docs: list[dict], market: str, config: dict) 
     candidates: list[dict] = []
     seen_fp: set[str] = set()
     for raw in raw_docs:
-        if market == "es" and not has_explicit_catalog_currency(raw, "EUR"):
+        item = _prepare_market_product(raw, market)
+        if item is None:
             continue
-        item = prepare_public_product(raw, market)
-        if not is_usable_public_product(item, market):
-            continue
-        if market == "es":
-            if str(item.get("currency") or "").strip().upper() not in ("", "EUR"):
-                continue
-            item["currency"] = "EUR"
         fp = item.get("fingerprint") or f"{item.get('store')}|{item.get('name')}|{item.get('newPrice')}"
         if fp in seen_fp:
             continue
