@@ -490,3 +490,33 @@ def test_legacy_reel_report_still_has_target_reporter_and_date(monkeypatch):
     assert (report['targetId'], report['reporterId'], report['createdAt']) == (
         'reel-4', 'member-2', '2026-12-10T12:00:00',
     )
+
+
+def test_community_rules_acceptance_is_current_and_account_scoped(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routes import account
+    from services import contribution_policy as policy
+
+    db = _Db()
+    monkeypatch.setattr(policy.firebase, 'db', db)
+    app = FastAPI()
+    app.include_router(account.router)
+    actor = {'uid': 'alice'}
+    path = '/api/account/community-acceptance'
+    with TestClient(app) as client:
+        assert client.get(path).status_code == 401
+        app.dependency_overrides[require_active_user] = lambda: actor
+        assert client.get(path).json()['accepted'] is False
+        assert client.post(path, json={'version': 'old'}).status_code == 409
+        assert client.post(path, json={'version': policy.VERSION, 'uid': 'bob'}).status_code == 422
+        accepted = client.post(path, json={'version': policy.VERSION}).json()
+        assert accepted['accepted'] is True
+        assert accepted['acceptedAt']
+        assert client.post(path, json={'version': policy.VERSION}).json() == accepted
+        assert client.get(path).json() == accepted
+        actor['uid'] = 'bob'
+        assert client.get(path).json()['accepted'] is False
+        actor['uid'] = 'alice'
+        monkeypatch.setattr(policy, 'VERSION', 'new')
+        assert client.get(path).json()['accepted'] is False

@@ -689,6 +689,11 @@ def export_account(uid: str) -> dict[str, Any]:
     except Exception as exc:
         errors.append(_error("user_streaks", "id", exc))
         payload["user_streaks"] = {}
+    try:
+        record = database.collection("ugc_policy_acceptances").document(uid).get()
+        payload["ugc_policy_acceptance"] = (record.to_dict() or {}) if record.exists else {}
+    except Exception as exc:
+        errors.append(_error("ugc_policy_acceptances", "id", exc))
     payload["truncated"] = truncated
     if errors:
         payload["exportErrors"] = errors
@@ -759,6 +764,7 @@ def delete_account(uid: str) -> dict[str, Any]:
     profile_ops = [
         ("delete", _ref(database, "users", uid), None),
         ("delete", _ref(database, "user_streaks", uid), None),
+        ("delete", _ref(database, "ugc_policy_acceptances", uid), None),
     ]
     if _commit(database, profile_ops, errors, "users") == len(profile_ops):
         stats["deleted"] += 1
