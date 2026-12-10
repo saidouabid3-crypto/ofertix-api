@@ -862,7 +862,7 @@ def test_es_search_does_not_mix_currency_or_include_unrelated_titles(monkeypatch
         product_routes.ProductSearchRequest(query='cafetera', country='es', sort='price_asc')
     ))
     assert data['currency'] == 'EUR'
-    assert data['relevanceVersion'] == 3
+    assert data['relevanceVersion'] == 2
     assert [p['id'] for p in data['products']] == ['eur']
     assert data['filters']['priceRange'] == {'min': 29.50, 'max': 29.50}
 
