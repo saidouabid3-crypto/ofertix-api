@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import re
 from datetime import datetime, timezone
 from typing import Any
 
 from core.firebase import db
+from importers.impact_prices import present_stored_catalog
 from services import onesignal_service
 from services.push_notification_service import push_notification_service
 
@@ -131,7 +134,7 @@ class PriceAlertCheckerService:
         stored_price = self._to_float(
             data.get("currentPrice") or data.get("newPrice") or data.get("baselinePrice")
         )
-        currency = str(data.get("currency") or "EUR").strip()
+        currency = str(data.get("currency") or "").strip().upper()
         product_name = str(
             data.get("productName") or data.get("name") or product_id
         ).strip()
@@ -139,26 +142,28 @@ class PriceAlertCheckerService:
 
         # A target price is optional. Without one, the alert fires on a drop
         # below the price captured when the alert was created.
-        if not product_id or (target_price is None and baseline_price is None):
+        if not product_id or not user_id or not re.fullmatch(r"[A-Z]{3}", currency) or (
+            target_price is None and baseline_price is None
+        ):
             await asyncio.to_thread(
                 self._safe_update,
                 doc,
                 {
-                    "lastError": "missing productId or price to compare",
+                    "lastError": "missing recipient, product, currency or comparison price",
                     "lastCheckedAt": _now_iso(),
                 },
             )
             return {"status": "skipped"}
 
         # Resolve the latest price.
-        latest_price = await self._resolve_latest_price(product_id, stored_price)
+        latest_price = await self._resolve_latest_price(product_id, currency)
 
         if latest_price is None:
             await asyncio.to_thread(
                 self._safe_update,
                 doc,
                 {
-                    "lastError": "could not resolve product price",
+                    "lastError": "no current catalog price in alert currency",
                     "lastCheckedAt": _now_iso(),
                 },
             )
@@ -203,14 +208,16 @@ class PriceAlertCheckerService:
                     },
                 )
             else:
-                # Keep the existing FCM path until OneSignal is configured.
-                await push_notification_service.notify_price_drop(
+                # A personal target must not notify unrelated watchers.
+                sent_count = await push_notification_service.notify_price_drop(
+                    recipient_uid=user_id,
                     product_id=product_id,
                     product_name=product_name,
                     old_price=stored_price or latest_price,
                     new_price=latest_price,
                     currency=currency,
                 )
+                push_sent = sent_count > 0
 
             recorded = await self._write_notification_record(
                 user_id=user_id,
@@ -249,7 +256,7 @@ class PriceAlertCheckerService:
     # ── Price resolution ───────────────────────────────────────────────────────
 
     async def _resolve_latest_price(
-        self, product_id: str, fallback: float | None
+        self, product_id: str, currency: str
     ) -> float | None:
         """
         Attempts to fetch the live price from the products collection.
@@ -257,7 +264,7 @@ class PriceAlertCheckerService:
         Strategy:
           1. Direct document lookup by product_id (fastest).
           2. Field query (products where id == product_id) if #1 misses.
-          3. Falls back to the price stored on the alert document.
+          Never use the alert baseline or another currency as a new price.
         """
         # Strategy 1: document lookup.
         try:
@@ -265,9 +272,7 @@ class PriceAlertCheckerService:
                 db.collection("products").document(product_id).get
             )
             if doc.exists:
-                price = self._price_from_doc(doc.to_dict() or {})
-                if price is not None:
-                    return price
+                return self._price_from_doc(doc.to_dict() or {}, currency)
         except Exception as exc:
             logger.debug("Direct product fetch failed for %s: %s", product_id, exc)
 
@@ -282,21 +287,30 @@ class PriceAlertCheckerService:
                 )
             )
             if results:
-                price = self._price_from_doc(results[0].to_dict() or {})
-                if price is not None:
-                    return price
+                return self._price_from_doc(results[0].to_dict() or {}, currency)
         except Exception as exc:
             logger.debug("Product field query failed for %s: %s", product_id, exc)
 
-        # Strategy 3: fall back to stored price on the alert.
-        return fallback
+        return None
 
     @staticmethod
-    def _price_from_doc(data: dict[str, Any]) -> float | None:
+    def _price_from_doc(data: dict[str, Any], currency: str) -> float | None:
+        if (data.get("isExpired") is True or data.get("isActive") is False
+            or data.get("active") is False or data.get("visibleToUsers") is False
+            or str(data.get("status") or "active").lower() not in {
+                "active", "approved", "published", "trusted", "needs_review"
+            }
+            or str(data.get("stockAvailability") or "").strip().lower().replace("_", "").replace(" ", "")
+                in {"outofstock", "oos", "unavailable", "soldout"}
+        ):
+            return None
+        codes = {str(data[k]).strip().upper() for k in ("currency", "currencyCode") if data.get(k)}
+        if codes != {currency}:
+            return None
         for key in ("newPrice", "price", "currentPrice", "sale_price"):
-            value = PriceAlertCheckerService._to_float(data.get(key))
-            if value is not None:
-                return value
+            if PriceAlertCheckerService._to_float(data.get(key)) is not None:
+                normalized = present_stored_catalog({**data, "newPrice": data[key]})
+                return PriceAlertCheckerService._to_float(normalized.get("newPrice"))
         return None
 
     # ── Notification record ────────────────────────────────────────────────────
@@ -335,7 +349,7 @@ class PriceAlertCheckerService:
             "productImage": str(data.get("productImage") or data.get("image") or ""),
             "affiliateUrl": str(data.get("affiliateUrl") or ""),
             "source": "price_alert_checker",
-            "pushProvider": provider,
+            "pushProvider": "fcm" if provider == "record_only" and push_sent else provider,
             "pushSent": push_sent,
             "read": False,
             "createdAt": _now_iso(),
@@ -351,11 +365,11 @@ class PriceAlertCheckerService:
 
     @staticmethod
     def _to_float(value: Any) -> float | None:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
             f = float(value)
-            return f if f > 0 else None
+            return f if math.isfinite(f) and f > 0 else None
         except (TypeError, ValueError):
             return None
 

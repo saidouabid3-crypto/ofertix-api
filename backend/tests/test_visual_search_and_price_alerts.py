@@ -308,7 +308,8 @@ def test_checker_triggers_on_target_and_records_without_onesignal(monkeypatch):
     doc = _alert_doc("a1", targetPrice=80, currentPrice=99, baselinePrice=99)
     monkeypatch.setattr(service, "_fetch_active_alerts", lambda: [doc])
 
-    async def latest(product_id, fallback):
+    async def latest(product_id, currency):
+        assert currency == "EUR"
         return 70
 
     recorded = {}
@@ -318,6 +319,7 @@ def test_checker_triggers_on_target_and_records_without_onesignal(monkeypatch):
         return True
 
     async def fcm(**kwargs):
+        assert kwargs["recipient_uid"] == "user-1"
         return 0
 
     monkeypatch.setattr(service, "_resolve_latest_price", latest)
@@ -346,7 +348,8 @@ def test_checker_triggers_a_drop_when_no_target_is_set(monkeypatch):
     doc = _alert_doc("a2", currentPrice=99, baselinePrice=99)
     monkeypatch.setattr(service, "_fetch_active_alerts", lambda: [doc])
 
-    async def latest(product_id, fallback):
+    async def latest(product_id, currency):
+        assert currency == "EUR"
         return 90
 
     async def write(**kwargs):
@@ -381,7 +384,8 @@ def test_checker_does_not_fire_when_price_is_still_above_target(monkeypatch):
     doc = _alert_doc("a3", targetPrice=50, currentPrice=99, baselinePrice=99)
     monkeypatch.setattr(service, "_fetch_active_alerts", lambda: [doc])
 
-    async def latest(product_id, fallback):
+    async def latest(product_id, currency):
+        assert currency == "EUR"
         return 80
 
     monkeypatch.setattr(service, "_resolve_latest_price", latest)
@@ -389,3 +393,52 @@ def test_checker_does_not_fire_when_price_is_still_above_target(monkeypatch):
     assert result["triggered"] == 0
     assert doc.data.get("triggered") is not True
     assert doc.data["latestPrice"] == 80
+
+
+def test_checker_does_not_use_stored_baseline_when_product_is_missing(monkeypatch):
+    from unittest.mock import MagicMock
+
+    database = MagicMock()
+    database.collection.return_value.document.return_value.get.return_value.exists = False
+    database.collection.return_value.where.return_value.limit.return_value.stream.return_value = []
+    monkeypatch.setattr("services.price_alert_checker_service.db", database)
+    service = PriceAlertCheckerService()
+    doc = _alert_doc("fallback", targetPrice=100, currentPrice=50, baselinePrice=50)
+    assert asyncio.run(service._process_alert(doc)) == {"status": "skipped"}
+    assert doc.data["active"] is True
+    assert "latestPrice" not in doc.data
+
+
+def test_alert_price_requires_currency_and_eligible_stock():
+    resolve = PriceAlertCheckerService._price_from_doc
+    row = {"newPrice": 14.90, "currency": "EUR"}
+    assert resolve(row, "EUR") == 14.90
+    assert resolve(row, "USD") is None
+    assert resolve({**row, "currencyCode": "USD"}, "EUR") is None
+    assert resolve({"newPrice": 14.90}, "EUR") is None
+    assert resolve({**row, "bool": True, "newPrice": True}, "EUR") is None
+    assert resolve({**row, "newPrice": "Infinity"}, "EUR") is None
+    assert resolve({**row, "status": "hidden"}, "EUR") is None
+    assert resolve({**row, "stockAvailability": "out_of_stock"}, "EUR") is None
+
+
+def test_fcm_targeted_alert_does_not_query_other_watchers(monkeypatch):
+    from services.push_notification_service import PushNotificationService
+
+    service = PushNotificationService()
+    monkeypatch.setattr(service, "_collect_interested_users",
+                        lambda *_: pytest.fail("personal alert queried all watchers"))
+    seen = []
+
+    def profile(uid):
+        seen.append(uid)
+        return {"language": "es", "tokens": ["device-token"]}
+
+    monkeypatch.setattr(service, "_user_profile", profile)
+    monkeypatch.setattr(service, "_send_fcm", lambda *_: True)
+    sent = asyncio.run(service.notify_price_drop(
+        product_id="p1", product_name="test", old_price=80, new_price=70,
+        currency="EUR", recipient_uid="user-1",
+    ))
+    assert sent == 1
+    assert seen == ["user-1"]

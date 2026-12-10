@@ -52,6 +52,16 @@ def secure_image_fields(item: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def has_explicit_catalog_currency(raw: dict[str, Any], expected: str) -> bool:
+    """Check original price codes before normalization can default them."""
+    codes = {
+        str(raw[key]).strip().upper()
+        for key in ("currency", "currencyCode", "currency_code")
+        if raw.get(key) is not None and str(raw[key]).strip()
+    }
+    return codes == {expected}
+
+
 def prepare_public_product(raw: dict[str, Any], market: str) -> dict[str, Any]:
     """Normalize display fields without overwriting stored catalog decisions.
 

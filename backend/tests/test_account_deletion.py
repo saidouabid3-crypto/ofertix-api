@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 os.environ.setdefault("FIREBASE_REQUIRED", "false")
 
-from core.auth import require_active_user
+from core.auth import require_active_user, require_recent_user
 from main import app
 from services import account_service
 
@@ -540,6 +540,7 @@ def test_export_and_delete_routes_return_json(client, monkeypatch):
     assert body["data"]["profile"]["email"] == "ana@example.com"
     assert "fcmToken" not in body["data"]["profile"]
 
+    app.dependency_overrides[require_recent_user] = lambda: {"uid": "me"}
     deleted = client.post("/api/account/delete")
     assert deleted.status_code == 200
     assert deleted.json()["data"]["authDeleted"] is True
@@ -552,7 +553,7 @@ def test_delete_route_stays_retryable_when_firestore_fails(client, monkeypatch):
     _put(database, "ai_usage_logs", "ai-1", {"uid": "me"})
     database.fail_queries.add("ai_usage_logs")
     _install(monkeypatch, database)
-    app.dependency_overrides[require_active_user] = lambda: {"uid": "me", "email": "", "name": ""}
+    app.dependency_overrides[require_recent_user] = lambda: {"uid": "me", "email": "", "name": ""}
 
     response = client.post("/api/account/delete")
 
@@ -586,3 +587,39 @@ def test_cloudinary_destroy_treats_missing_asset_as_deleted(monkeypatch):
     result = account_service._destroy_cloudinary([("ofertix/marketplace/img_a", "image")])
     assert result == {"deleted": 1, "errors": 0, "configured": True}
     assert seen == [("ofertix/marketplace/img_a", "image", True)]
+
+
+@pytest.mark.parametrize("auth_time, expected", [
+    (1900, 200), (1699, 403), (None, 403), (2031, 403), (True, 403),
+])
+def test_delete_requires_recent_verified_credentials(client, monkeypatch, auth_time, expected):
+    from core import auth
+    from routes import account
+
+    monkeypatch.setattr(auth.time, "time", lambda: 2000)
+    def verify(token, *, check_revoked):
+        assert token == "test-token"
+        assert check_revoked is True
+        return {"uid": "me", "auth_time": auth_time}
+    monkeypatch.setattr(auth.firebase_auth, "verify_id_token", verify)
+    calls = []
+    def purge(uid):
+        calls.append(uid)
+        return {"ok": True, "authDeleted": True}
+    monkeypatch.setattr(account, "delete_account", purge)
+
+    response = client.post("/api/account/delete", headers={"Authorization": "Bearer test-token"})
+    assert response.status_code == expected
+    assert calls == (["me"] if expected == 200 else [])
+
+
+def test_delete_refuses_rejected_credentials_without_writes(client, monkeypatch):
+    from core import auth
+    from routes import account
+
+    def reject(*args, **kwargs):
+        raise ValueError("Invalid token")
+    monkeypatch.setattr(auth.firebase_auth, "verify_id_token", reject)
+    monkeypatch.setattr(account, "delete_account", lambda _: pytest.fail("must not delete"))
+    response = client.post("/api/account/delete", headers={"Authorization": "Bearer expired-token"})
+    assert response.status_code == 401

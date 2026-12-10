@@ -54,6 +54,7 @@ def _product(
         'trustStatus': trust,
         'discount': discount,
         'newPrice': price,
+        'currency': 'EUR',
         'image': image,
         'affiliateUrl': link or f'http://link.test/{id}',
         'images': images if images is not None else [image, image],  # 2 images by default
@@ -729,3 +730,66 @@ class TestBuildDiscoveryFeed:
                 assert not old
             if old:
                 assert old > new
+
+
+def test_spanish_feed_filters_currency_and_does_not_inflate_savings(monkeypatch):
+    from services import listing_snapshot
+    from services import discovery_feed_service as discovery
+
+    def row(pid, **fields):
+        return _product(id=pid) | fields
+
+    rows = [
+        row('dollars', currency='USD'),
+        row('pounds', currency='GBP'),
+        row('ambiguous', currencyCode='USD'),
+        row('unknown', currency=None),
+        row('code-only', currency=None, currencyCode='eur'),
+        row('valid', discount=90, oldPrice=100, newPrice=80, oldPriceCurrency='EUR'),
+        row('wrong-reference', discount=90, oldPrice=100, oldPriceCurrency='USD',
+            compareAtPrice=100, originalPriceCents=10000),
+        row('no-reference', discount=95, adminNotes='staff-only', internalNotes='staff-only'),
+    ]
+    monkeypatch.setattr(listing_snapshot, 'feed_window', lambda _db: rows)
+    # Keep the fixture focused on prices, without calling image validation.
+    monkeypatch.setattr(discovery, 'prepare_public_product', lambda raw, _: dict(raw))
+    result = build_discovery_feed(country='es', limit=10, day_seed=SEED)
+    by_id = {p['id']: p for p in result['products']}
+    assert set(by_id) == {'valid', 'wrong-reference', 'no-reference', 'code-only'}
+    assert {row['currency'] for row in by_id.values()} == {'EUR'}
+    assert by_id['valid']['discount'] == 20
+    assert by_id['wrong-reference']['discount'] == 0
+    assert by_id['wrong-reference']['oldPrice'] == 0
+    assert 'compareAtPrice' not in by_id['wrong-reference']
+    assert 'originalPriceCents' not in by_id['wrong-reference']
+    assert by_id['no-reference']['discount'] == 0
+    assert 'adminNotes' not in by_id['no-reference']
+    assert 'internalNotes' not in by_id['no-reference']
+    assert {p['id'] for p in result['sections']['bestDiscountToday']} <= {'valid'}
+
+
+def test_specialty_sections_do_not_fall_back_to_generic_offers(monkeypatch):
+    from services import discovery_feed_service as discovery
+    offers = [_product(id=f'ordinary-{i}', trust='unknown') for i in range(50)]
+    monkeypatch.setattr(discovery, '_fetch_usable_products', lambda *_: offers)
+    result = build_discovery_feed(country='es', limit=20, day_seed=SEED)
+    assert result['products']
+    assert result['sections']['verifiedDeals'] == []
+    assert result['sections']['bestDiscountToday'] == []
+
+
+
+def test_spanish_feed_refills_thin_window_from_memory_only(monkeypatch):
+    from services import listing_snapshot
+    from services import discovery_feed_service as discovery
+
+    usd = _product(id='wrong') | {'currency': 'USD'}
+    euro = [_product(id=f'eur-{i}', store=f'ES-{i % 3}') for i in range(25)]
+    other_market = _product(id='france', country='fr', country_code='fr')
+    monkeypatch.setattr(listing_snapshot, 'feed_window', lambda _: [usd, euro[0]])
+    monkeypatch.setattr(listing_snapshot, 'memory_index', lambda: [usd, other_market, *euro])
+    monkeypatch.setattr(discovery, 'prepare_public_product', lambda raw, _: dict(raw))
+    result = build_discovery_feed(country='es', limit=20, day_seed=SEED)
+    assert result['count'] == len(euro)
+    assert len(result['products']) == 20
+    assert {p['id'] for p in result['products']} <= {p['id'] for p in euro}

@@ -3,6 +3,7 @@ from repositories.smart_reel_repository import smart_reel_repository
 from services.cloudinary_service import CloudinaryService
 from services.deal_score_service import DealScoreService
 from services.fake_discount_service import FakeDiscountService
+from services.reel_visibility import trusted_admin_upload
 
 
 MODERATION_STATUSES = {'pending', 'approved', 'rejected'}
@@ -38,7 +39,7 @@ class SmartReelService:
             'username': str(username or ''),
         }
 
-    def create_reel(self, payload, current_user: dict | None = None):
+    def create_reel(self, payload, current_user: dict | None = None, *, verified_admin_upload: bool = False):
         user_profile = self._resolve_user_profile(current_user)
 
         current_price = payload.current_price
@@ -73,11 +74,17 @@ class SmartReelService:
             'deal_score': deal_score,
             'ai_verdict': DealScoreService.ai_verdict(deal_score),
             'fake_discount_risk': fake_risk,
-            # New uploads stay off the public feed until a moderator approves them.
             'status': 'pending',
             'visibleToUsers': False,
+            'publicationPolicy': 'pending_review',
             'provider': 'cloudinary',
         }
+        if verified_admin_upload and trusted_admin_upload(data, raw_video_url):
+            data.update({
+                'status': 'approved',
+                'visibleToUsers': True,
+                'publicationPolicy': 'verified_admin_upload',
+            })
         return smart_reel_repository.create(data)
 
     def update_reel(self, reel_id: str, payload, current_user: dict):

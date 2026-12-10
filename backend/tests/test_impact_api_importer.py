@@ -873,7 +873,10 @@ def test_schedule_and_blueprint_name_the_impact_settings_without_secrets():
     assert "https://ofertix-api.onrender.com/health/ready" in workflow
     assert "--retry 6" in workflow
     assert "--retry-delay 20" in workflow
-    assert "X-Job-Secret: ${{ secrets.ALVENOOK_JOB_SECRET }}" in workflow
+    assert "JOB_SECRET: ${{ secrets.ALVENOOK_JOB_SECRET }}" in workflow
+    assert '--header "X-Job-Secret: $JOB_SECRET"' in workflow
+    assert "--output /dev/null --write-out '%{http_code}'" in workflow
+    assert "Impact trigger HTTP status:" in workflow
     assert TOKEN not in workflow
     assert "type: cron" not in (ROOT / "render.yaml").read_text(encoding="utf-8")
 
