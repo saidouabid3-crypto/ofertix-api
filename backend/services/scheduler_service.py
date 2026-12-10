@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -33,6 +34,22 @@ def _alert_scheduler_enabled() -> bool:
         "yes",
         "on",
     }
+
+
+def _sync_prodirect() -> None:
+    from importers.impact_api import (
+        ImpactConfigError,
+        ImpactImportBusy,
+        ImpactNotReady,
+        begin_impact_import,
+    )
+
+    try:
+        begin_impact_import(only_prodirect=True)
+    except ImpactImportBusy:
+        logger.info("ProDirect sync skipped while another Impact import is active")
+    except (ImpactConfigError, ImpactNotReady):
+        logger.warning("ProDirect sync unavailable: Impact or Firestore is not configured")
 
 
 class SchedulerService:
@@ -97,6 +114,17 @@ class SchedulerService:
                 import_impact,
                 trigger=IntervalTrigger(hours=_hours("CATALOG_IMPORT_INTERVAL_HOURS", 24)),
                 id="catalog_import",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+
+        if os.getenv("ENABLE_PRODIRECT_ES_SYNC", "").strip().lower() in {"1", "true", "yes", "on"}:
+            self._scheduler.add_job(
+                _sync_prodirect,
+                trigger=IntervalTrigger(hours=12),
+                next_run_time=datetime.now(timezone.utc) + timedelta(seconds=45),
+                id="impact_prodirect_es",
                 replace_existing=True,
                 max_instances=1,
                 coalesce=True,
