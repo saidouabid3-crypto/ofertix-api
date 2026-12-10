@@ -25,6 +25,7 @@ import httpx
 
 from services.public_product_service import has_explicit_catalog_currency, sanitize_public_product
 from services.prodirect_spain_catalog import staging_rows
+from services.staging_us_catalog import staging_rows as us_staging_rows
 
 _STAGING_HOST = "alvenook-release-staging.onrender.com"
 _PUBLIC_FEED = "https://ofertix-api.onrender.com/products"
@@ -181,6 +182,8 @@ def rows_for_market(market: str) -> list[dict[str, Any]] | None:
     """Merge independent merchant feeds; a failed OPPO fetch cannot hide ProDirect."""
     if not enabled():
         return None
+    if market == "us":
+        return us_staging_rows()
     if market != "es":
         return []
     sports = staging_rows()
