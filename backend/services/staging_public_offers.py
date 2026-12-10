@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 import httpx
 
 from services.public_product_service import has_explicit_catalog_currency, sanitize_public_product
+from services.prodirect_spain_catalog import staging_rows
 
 _STAGING_HOST = "alvenook-release-staging.onrender.com"
 _PUBLIC_FEED = "https://ofertix-api.onrender.com/products"
@@ -136,7 +137,7 @@ def _trusted_row(row: Any, now: datetime) -> dict[str, Any] | None:
     })
 
 
-def rows_for_market(market: str) -> list[dict[str, Any]] | None:
+def _oppo_rows(market: str) -> list[dict[str, Any]] | None:
     """None means unavailable; [] means this preview has no such market."""
     global _cached, _next_poll, _snapshot_time
     if not enabled():
@@ -174,3 +175,16 @@ def rows_for_market(market: str) -> list[dict[str, Any]] | None:
         _snapshot_time = monotonic()
         _next_poll = _snapshot_time + 180
         return deepcopy(_cached)
+
+
+def rows_for_market(market: str) -> list[dict[str, Any]] | None:
+    """Merge independent merchant feeds; a failed OPPO fetch cannot hide ProDirect."""
+    if not enabled():
+        return None
+    if market != "es":
+        return []
+    sports = staging_rows()
+    oppo = _oppo_rows(market)
+    if oppo is None and not sports:
+        return None
+    return [*(oppo or []), *sports]
