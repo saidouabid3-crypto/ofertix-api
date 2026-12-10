@@ -464,6 +464,7 @@ def build_discovery_feed(
     day_seed: str,
     variant: str = 'A',
     seen_ids: list[str] | None = None,
+    preview_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Build the living discovery feed.
@@ -478,7 +479,10 @@ def build_discovery_feed(
     # full products for the default Home request.
     read_limit = 80
 
-    all_products = _fetch_usable_products(market, read_limit)
+    all_products = _fetch_usable_products(market, read_limit) if preview_rows is None else [
+        sanitize_public_product(item) for raw in preview_rows
+        if is_usable_public_product(item := prepare_public_product(raw, market), market)
+    ]
 
     if not all_products:
         return {

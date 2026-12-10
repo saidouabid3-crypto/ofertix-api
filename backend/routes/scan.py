@@ -26,6 +26,7 @@ from core.market_config import SUPPORTED_MARKETS, normalize_market
 from routes.products import _prepare_search_candidates
 from schemas.scan_schema import ScanRequest, ScanResponse
 from services.listing_snapshot import search_index
+from services import staging_public_offers
 from services.open_food_facts import lookup_barcode
 from services.public_catalog_policy import load_catalog_config
 
@@ -121,6 +122,21 @@ async def scan_product(request: ScanRequest, http_request: Request) -> Any:
     try:
         catalog_available = db is not None
         matches = await asyncio.to_thread(_catalog_matches, code, market) if catalog_available else []
+        if not catalog_available and staging_public_offers.enabled():
+            rows = await asyncio.to_thread(staging_public_offers.rows_for_market, market)
+            # Only authoritative standard barcode fields qualify here. The
+            # public feed often has no GTIN, so product identity can still be
+            # shown separately, never a lookalike merchant price.
+            exact = [row for row in (rows or []) if any(
+                _numeric_gtin(value := _clean(row[key]))
+                and value.zfill(14) == code.zfill(14)
+                for key in ("barcode", "ean", "ean13", "gtin", "upc")
+                if _numeric_gtin(code) and row.get(key) is not None
+            )]
+            if exact:
+                config = await asyncio.to_thread(load_catalog_config)
+                matches = _prepare_search_candidates(exact, market, config)
+                catalog_available = bool(matches)
         reference = None
         if not matches and _numeric_gtin(code):
             row = await asyncio.to_thread(lookup_barcode, code)

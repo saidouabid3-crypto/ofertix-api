@@ -29,6 +29,7 @@ from services.public_product_service import (
 )
 from services.smart_search_service import category_matches, rank_search_results
 from services.catalog_snapshot import interleave_by_store, visible_products
+from services import staging_public_offers
 
 
 class ProductSearchRequest(BaseModel):
@@ -155,7 +156,6 @@ def _prepare_market_product(raw: dict, market: str) -> dict | None:
 
 async def _load_public_product(product_id: str, market: str) -> dict | None:
     """Load one product through the same public preparation as Product Details."""
-    _require_catalog()
     config = await asyncio.to_thread(load_catalog_config)
 
     def _prepare(raw: dict) -> dict | None:
@@ -165,6 +165,13 @@ async def _load_public_product(product_id: str, market: str) -> dict | None:
         if not evaluate_public_product(item, config).get("visible", False):
             return None
         return sanitize_public_product(item)
+
+    if db is None:
+        rows = await asyncio.to_thread(staging_public_offers.rows_for_market, market)
+        if rows is None:
+            _require_catalog()
+        raw = next((row for row in rows if row.get("id") == product_id), None)
+        return _prepare(raw) if raw is not None else None
 
     try:
         doc = await asyncio.to_thread(
@@ -264,6 +271,14 @@ async def get_products(
     )
 
     async def _load() -> dict:
+        if db is None and staging_public_offers.enabled():
+            raw_docs = await asyncio.to_thread(staging_public_offers.rows_for_market, market)
+            if raw_docs is None:
+                _require_catalog()
+            config = await asyncio.to_thread(load_catalog_config)
+            return _build_products_response(
+                raw_docs, config, market, limit, page, wanted_category, wanted_store
+            )
         config, raw_docs = await asyncio.gather(
             asyncio.to_thread(load_catalog_config),
             asyncio.to_thread(
@@ -362,6 +377,12 @@ def _prepare_search_candidates(raw_docs: list[dict], market: str, config: dict) 
 
 
 def _search_candidates(market: str, config: dict) -> list[dict]:
+    if db is None and staging_public_offers.enabled():
+        rows = staging_public_offers.rows_for_market(market)
+        if rows is None:
+            _require_catalog()
+        return _prepare_search_candidates(rows, market, config)
+
     from services.listing_snapshot import (
         fast_sample, persist_from_rows, schedule_rebuild, search_index, search_index_revision,
     )

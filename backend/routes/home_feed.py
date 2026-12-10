@@ -9,12 +9,14 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from core.firebase import db
+from core.market_config import normalize_market
 from services.catalog_edge_cache import (
     catalog_cache,
     HOME_FEED_FRESH_TTL,
     HOME_FEED_STALE_TTL,
 )
 from services.discovery_feed_service import build_discovery_feed
+from services import staging_public_offers
 
 router = APIRouter(prefix='/home-feed', tags=['home-feed'])
 
@@ -88,7 +90,7 @@ async def home_feed(
     variant: str = Query('', description='Feed variant / refresh token (1-12 alphanumeric)'),
     seenIds: str = Query('', description='Comma-separated product IDs seen recently (max 50)'),
 ):
-    if db is None:
+    if db is None and not staging_public_offers.enabled():
         raise HTTPException(status_code=503, detail="Catalog is temporarily unavailable")
 
     day = _day_seed()
@@ -108,6 +110,13 @@ async def home_feed(
     async def _load() -> dict:
         # Keep the expensive cached feed shared across users. Per-user seenIds
         # are applied after the cache read by _apply_seen_demotion below.
+        preview_rows = None
+        if db is None:
+            preview_rows = await asyncio.to_thread(
+                staging_public_offers.rows_for_market, normalize_market(country)
+            )
+            if preview_rows is None:
+                raise HTTPException(status_code=503, detail="Catalog is temporarily unavailable")
         return await asyncio.to_thread(
             build_discovery_feed,
             country=country,
@@ -115,6 +124,7 @@ async def home_feed(
             day_seed=day,
             variant=v,
             seen_ids=[],
+            preview_rows=preview_rows,
         )
 
     result = await catalog_cache.get_or_load(
