@@ -284,8 +284,8 @@ class SmartReelRepository:
         report_ref = self.reports_collection.document(report_id)
         now = datetime.utcnow().isoformat()
 
+        reel_data = reel_doc.to_dict() or {}
         if report_ref.get().exists:
-            reel_data = reel_doc.to_dict() or {}
             return {
                 'already_reported': True,
                 'reports': int(reel_data.get('reports', 0)),
@@ -293,10 +293,10 @@ class SmartReelRepository:
 
         report_ref.set({
             'reel_id': reel_id,
+            'reel_title': str(reel_data.get('title') or '')[:160],
             'viewer_id': viewer_id,
             'created_at': now,
         })
-        reel_data = reel_doc.to_dict() or {}
         new_reports = int(reel_data.get('reports', 0)) + 1
         self.collection.document(reel_id).update({
             'reports': new_reports,

@@ -23,6 +23,9 @@ class _Doc:
     def delete(self):
         self._collection.data.pop(self.id, None)
 
+    def update(self, value):
+        self.set(value, merge=True)
+
     def set(self, value, merge=False):
         if merge:
             current = dict(self._collection.data.get(self.id) or {})
@@ -450,3 +453,40 @@ def test_reel_messages_use_the_same_block_policy_as_direct_messages(monkeypatch)
     create_block('seller-1', 'buyer-1')
     with pytest.raises(PermissionError, match='conversation is unavailable'):
         service.send_message('reel-1', payload, buyer)
+
+
+def test_reel_report_carries_target_reporter_and_date_into_admin_queue(monkeypatch):
+    from repositories import admin_repository as admin_module
+    from repositories import smart_reel_repository as reels_module
+
+    fake_db = _Db()
+    monkeypatch.setattr(admin_module, 'db', fake_db)
+    monkeypatch.setattr(reels_module, 'db', fake_db)
+    reel = fake_db.collection('smart_reels').document('reel-9')
+    reel.set({'title': 'Kitchen offer', 'reports': 0})
+    repo = reels_module.SmartReelRepository()
+    assert repo.report_once('reel-9', 'member-1')['reports'] == 1
+    assert repo.report_once('reel-9', 'member-1')['already_reported'] is True
+
+    report, = admin_module.AdminRepository().list_reports()['reports']
+    assert report['reportType'] == 'reel_report'
+    assert report['targetId'] == 'reel-9'
+    assert report['targetTitle'] == 'Kitchen offer'
+    assert report['reporterId'] == 'member-1'
+    assert report['createdAt']
+
+
+def test_legacy_reel_report_still_has_target_reporter_and_date(monkeypatch):
+    from repositories import admin_repository as admin_module
+
+    fake_db = _Db()
+    monkeypatch.setattr(admin_module, 'db', fake_db)
+    fake_db.collection('reel_reports').document('legacy-1').set({
+        'reel_id': 'reel-4',
+        'viewer_id': 'member-2',
+        'created_at': '2026-12-10T12:00:00',
+    })
+    report, = admin_module.AdminRepository().list_reports()['reports']
+    assert (report['targetId'], report['reporterId'], report['createdAt']) == (
+        'reel-4', 'member-2', '2026-12-10T12:00:00',
+    )

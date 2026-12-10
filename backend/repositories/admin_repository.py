@@ -668,15 +668,15 @@ class AdminRepository:
                     reports.append({
                         'id': doc.id,
                         'reportType': collection_types.get(coll_name, coll_name),
-                        'targetId': data.get('reelId') or data.get('itemId') or data.get('productId') or data.get('targetId'),
-                        'targetTitle': data.get('reelTitle') or data.get('itemTitle') or data.get('productName') or data.get('targetTitle'),
-                        'reporterId': data.get('reporterId') or data.get('userId') or data.get('uid'),
+                        'targetId': data.get('reelId') or data.get('itemId') or data.get('productId') or data.get('targetId') or data.get('reel_id'),
+                        'targetTitle': data.get('reelTitle') or data.get('itemTitle') or data.get('productName') or data.get('targetTitle') or data.get('reel_title'),
+                        'reporterId': data.get('reporterId') or data.get('userId') or data.get('uid') or data.get('viewer_id'),
                         'reporterName': data.get('reporterName') or data.get('userName'),
                         'reason': data.get('reason'),
                         'status': data.get('status') or 'open',
                         'adminNote': data.get('adminNote') or data.get('note'),
-                        'createdAt': _ts(data.get('createdAt')),
-                        'updatedAt': _ts(data.get('updatedAt')),
+                        'createdAt': _ts(data.get('createdAt') or data.get('created_at')),
+                        'updatedAt': _ts(data.get('updatedAt') or data.get('updated_at')),
                     })
             except Exception:
                 pass
