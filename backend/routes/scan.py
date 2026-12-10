@@ -5,7 +5,7 @@ The Flutter ``ScanService`` posts ``{code, countryCode}`` to
 product shaped like the ``/products`` payload (so ``Product.fromMap`` decodes it
 directly). This route reuses the exact same Firestore retrieval and
 normalization pipeline as ``routes/products.py`` to guarantee that alignment,
-then matches the scanned code against product identifiers and titles.
+then matches the scanned code against exact product identifiers.
 
 All failures return a localized error payload via ``core.api_errors`` so the
 client can show a friendly message in the user's language.
@@ -127,8 +127,7 @@ async def scan_product(request: ScanRequest, http_request: Request) -> Any:
         if not matches and _numeric_gtin(code):
             row = await asyncio.to_thread(lookup_barcode, code)
             if row:
-                reference = {key: row.get(key) for key in ("name", "brand", "image")}
-                reference["source"] = "Open Food Facts"
+                reference = {key: row[key] for key in ("name", "brand", "source", "sourceUrl") if key in row}
         return ScanResponse(
             code=code, query=_best_query(matches[0]) if matches else code,
             country=market, currency=currency, count=len(matches), products=matches,
