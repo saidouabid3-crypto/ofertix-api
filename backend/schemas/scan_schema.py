@@ -41,3 +41,4 @@ class ScanResponse(BaseModel):
     currency: str = "EUR"
     count: int = 0
     products: list[dict[str, Any]] = Field(default_factory=list)
+    reference: dict[str, Any] | None = None

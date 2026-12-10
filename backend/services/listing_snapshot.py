@@ -56,7 +56,7 @@ PRODUCT_FIELDS = (
     "status", "visibleToUsers", "isExpired", "active", "isActive", "publicVisible",
     "countryCode", "country", "availableCountries", "shipsTo", "isExplicitlyGlobal",
     "affiliateUrl", "productUrl", "mobileAffiliateUrl",
-    "brand", "gtin", "mpn", "fingerprint",
+    "brand", "gtin", "upc", "ean", "ean13", "barcode", "sku", "mpn", "code", "asin", "fingerprint",
     "priceAccuracy", "priceSource", "finalPriceInStore", "priceNote",
     "compareAtCurrency", "oldPriceCurrency", "stockAvailability", "feedUpdatedAt",
     "qualityScore", "trustStatus", "qualityFlags", "catalogRankScore",

@@ -34,7 +34,7 @@ def lookup_barcode(code: str) -> dict | None:
     if payload.get("status") != 1:
         return None
     product = payload.get("product") or {}
-    name = str(product.get("product_name") or product.get("product_name_en") or "").strip()
+    name = str(product.get("product_name_es") or product.get("product_name") or product.get("product_name_en") or "").strip()
     if not name:
         return None
     image = str(product.get("image_front_url") or product.get("image_url") or "")
