@@ -19,8 +19,8 @@ def offer():
         "publicVisible": True, "isExpired": False, "admissionStatus": "approved",
         "affiliateUrl": "https://oppoes.pxf.io/c/example?u=https%3A%2F%2Fwww.oppo.com%2Fes%2Fproduct%2Freno%3Fsku%3D5011100430",
         "newPrice": 599, "oldPrice": 999, "discount": 40,
-        "image": "https://www.oppo.com/es/renopic.jpg",
-        "mainImage": "https://www.oppo.com/es/renopic.jpg",
+        "image": "https://opsg-imgcdn-eu.heytapimg.com/epb/sku/renopic.png",
+        "mainImage": "https://opsg-imgcdn-eu.heytapimg.com/epb/sku/renopic.png",
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "trustStatus": "trusted", "qualityScore": 85, "qualityFlags": [],
         "riskLevel": "low", "categoryGroup": "electronics", "categoryConfidence": 0.9,
@@ -101,3 +101,25 @@ def test_guest_home_products_detail_search_and_scan_reuse_staging_catalog(monkey
         exact_offer = client.post("/api/scan/product", json={"countryCode": "es", "code": "3017620422003"}).json()
         assert exact_offer["products"][0]["newPrice"] == 599
         assert exact_offer["reference"] is None
+
+
+def test_preview_replaces_html_image_with_exact_sku_asset(monkeypatch):
+    photo = "https://opsg-imgcdn-eu.heytapimg.com/epb/202512/17/hBznCMXocTrSsCZA.png"
+    row = offer()
+    row["image"] = row["mainImage"] = "https://www.oppo.com/es/product/reno?sku=5011100430"
+    monkeypatch.setattr(preview, "_reviewed_photos", lambda: {"5011100430": photo})
+    accepted = preview._trusted_row(row, datetime.now(timezone.utc))
+    assert accepted["images"] == [photo]
+    assert accepted["image"] == accepted["mainImage"] == photo
+    monkeypatch.setattr(preview, "_reviewed_photos", lambda: {"5011100431": photo})
+    assert preview._trusted_row(row, datetime.now(timezone.utc)) is None
+
+
+@pytest.mark.parametrize("value", [
+    "https://www.oppo.com/es/product/test.png",
+    "https://opsg-imgcdn-eu.heytapimg.com.evil.example/epb/test.png",
+    "http://opsg-imgcdn-eu.heytapimg.com/epb/test.png",
+    "https://opsg-imgcdn-eu.heytapimg.com/epb/test.html",
+])
+def test_preview_rejects_non_asset_urls(value):
+    assert preview._oppo_image(value) is None
