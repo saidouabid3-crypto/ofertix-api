@@ -212,11 +212,16 @@ async def message_creator(
     payload: SmartReelMessageCreate,
     current_user: dict = Depends(require_active_user),
 ):
-    message = smart_reel_service.send_message(
-        reel_id=reel_id,
-        payload=payload,
-        current_user=current_user,
-    )
+    try:
+        message = smart_reel_service.send_message(
+            reel_id=reel_id,
+            payload=payload,
+            current_user=current_user,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not message:
         raise HTTPException(status_code=404, detail='Smart reel not found')

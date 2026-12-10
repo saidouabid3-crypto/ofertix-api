@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from core.firebase import db
 from repositories.marketplace_repository import is_public_marketplace_item
+from services.block_service import require_contact_allowed
 from services.push_notification_service import push_notification_service
 
 try:
@@ -152,6 +153,7 @@ class MessageRepository:
 
         if not sender_id or not receiver_id or sender_id == receiver_id:
             raise ValueError('Invalid participants')
+        require_contact_allowed(db, sender_id, receiver_id)
 
         sender_profile = self._get_user_snapshot(sender_id, fallback=current_user)
         receiver_profile = self._get_user_snapshot(
@@ -248,6 +250,7 @@ class MessageRepository:
             raise ValueError('Marketplace listing has no seller')
         if seller_id == buyer_id:
             raise PermissionError('You cannot contact yourself')
+        require_contact_allowed(db, buyer_id, seller_id)
 
         buyer_profile = self._get_user_snapshot(buyer_id, fallback=current_user)
         seller_profile = self._get_user_snapshot(
@@ -367,6 +370,9 @@ class MessageRepository:
         participants = conversation.get('participants') or []
         if sender_id not in participants:
             return None
+        for recipient_id in participants:
+            if recipient_id != sender_id:
+                require_contact_allowed(db, sender_id, recipient_id)
         if conversation.get('status') not in ('', 'active'):
             raise PermissionError('Conversation is not active')
 
@@ -470,6 +476,9 @@ class MessageRepository:
             raise ValueError('Offers are only available for marketplace conversations')
         if sender_id != conversation.get('buyer_id'):
             raise PermissionError('Only the buyer can make an offer')
+        for recipient_id in conversation.get('participants') or []:
+            if recipient_id != sender_id:
+                require_contact_allowed(db, sender_id, recipient_id)
         if conversation.get('status') not in ('', 'active'):
             raise PermissionError('Conversation is not active')
         if amount <= 0:

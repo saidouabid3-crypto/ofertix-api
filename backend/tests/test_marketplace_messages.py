@@ -20,6 +20,9 @@ class _Doc:
         value = self._collection.data.get(self.id)
         return dict(value) if value is not None else None
 
+    def delete(self):
+        self._collection.data.pop(self.id, None)
+
     def set(self, value, merge=False):
         if merge:
             current = dict(self._collection.data.get(self.id) or {})
@@ -403,3 +406,47 @@ def test_delete_for_me_route_requires_auth():
     assert delete_route is not None, 'delete-for-me route missing'
     deps = {d.call for d in delete_route.dependant.dependencies}
     assert require_active_user in deps
+
+
+def test_block_prevents_new_messages_both_ways_and_preserves_chat_history(monkeypatch):
+    from services.block_service import create_block, delete_block
+    import core.firebase
+
+    repo, fake_db = _repo(monkeypatch)
+    monkeypatch.setattr(core.firebase, 'db', fake_db)
+    buyer, seller = {'uid': 'buyer-1'}, {'uid': 'seller-1'}
+    conversation = repo.start_marketplace_conversation('listing-1', 'Before', buyer)
+    cid = conversation['id']
+    create_block(seller['uid'], buyer['uid'])
+
+    with pytest.raises(PermissionError, match='conversation is unavailable'):
+        repo.start_marketplace_conversation('listing-1', 'After', buyer)
+    for member in [buyer, seller]:
+        with pytest.raises(PermissionError, match='conversation is unavailable'):
+            repo.add_message(cid, member['uid'], 'Member', 'After')
+    assert [m['text'] for m in repo.list_messages(cid, buyer)] == ['Before']
+
+    delete_block(seller['uid'], buyer['uid'])
+    assert repo.add_message(cid, buyer['uid'], 'Buyer', 'Unblocked')['text'] == 'Unblocked'
+
+
+def test_reel_messages_use_the_same_block_policy_as_direct_messages(monkeypatch):
+    from types import SimpleNamespace
+    from repositories import message_repository as messages_module
+    from services import smart_reel_service as reels_module
+    from services.block_service import create_block
+    import core.firebase
+
+    repo, fake_db = _repo(monkeypatch)
+    monkeypatch.setattr(core.firebase, 'db', fake_db)
+    monkeypatch.setattr(messages_module, 'message_repository', repo)
+    monkeypatch.setattr(reels_module, 'db', fake_db)
+    monkeypatch.setattr(reels_module.smart_reel_repository, 'get_by_id',
+                        lambda _rid: {'creator_id': 'seller-1', 'status': 'approved'})
+    service = reels_module.smart_reel_service
+    payload = SimpleNamespace(text='Hello')
+    buyer = {'uid': 'buyer-1', 'name': 'Buyer'}
+    assert service.send_message('reel-1', payload, buyer)['creator_id'] == 'seller-1'
+    create_block('seller-1', 'buyer-1')
+    with pytest.raises(PermissionError, match='conversation is unavailable'):
+        service.send_message('reel-1', payload, buyer)

@@ -27,6 +27,21 @@ def _doc_id(blocker_id: str, blocked_user_id: str) -> str:
     return f"{blocker_id}_{safe}"
 
 
+def require_contact_allowed(database, sender_id: str, recipient_id: str) -> None:
+    """Check both members' settings before any conversation write."""
+    if database is None:
+        raise HTTPException(status_code=503, detail="Messaging is temporarily unavailable")
+    for blocker, blocked in ((sender_id, recipient_id), (recipient_id, sender_id)):
+        try:
+            snapshot = database.collection("user_blocks").document(_doc_id(blocker, blocked)).get()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Messaging is temporarily unavailable") from exc
+        record = (snapshot.to_dict() or {}) if snapshot.exists else {}
+        if record.get("blockerId") == blocker and record.get("blockedUserId") == blocked:
+            # Do not reveal which member configured the block.
+            raise PermissionError("This conversation is unavailable")
+
+
 def _public(doc_id: str, data: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": doc_id,
