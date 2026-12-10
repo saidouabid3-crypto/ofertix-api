@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from importers.impact_api import (
+    ImpactApiError,
     ImpactSettings,
     MarketDecision,
     choose_catalogs,
@@ -269,6 +270,14 @@ class _Api:
         if path == "/Catalogs":
             rows = [row for row in self.catalogs if str(row["CampaignId"]) == params.get("CampaignId")]
             return httpx.Response(200, json=_paged("Catalogs", rows, page, size))
+        if path.startswith("/Campaigns/") and path.count("/") == 2:
+            matches = [r for r in self.campaigns if str(r["CampaignId"]) == path.split("/")[-1]]
+            if matches:
+                return httpx.Response(200, json=matches[0])
+        if path.startswith("/Catalogs/") and path.count("/") == 2:
+            matches = [r for r in self.catalogs if str(r["Id"]) == path.split("/")[-1]]
+            if matches:
+                return httpx.Response(200, json=matches[0])
         if path.startswith("/Catalogs/") and path.endswith("/Items"):
             catalog_id = path.split("/")[2]
             return httpx.Response(200, json=_paged("Items", self.items.get(catalog_id, []), page, size))
@@ -2325,12 +2334,32 @@ def test_scheduled_prodirect_sweep_does_not_touch_other_merchants():
         items={"1": [_item(1)]},
     )
     store = _Store()
+    with pytest.raises(ImpactApiError, match=r"404.*Campaigns/27940"):
+        _run(mock, store, only_prodirect=True)
+    assert not _products(store)
+    assert [path for path, _params in mock.calls] == ["/Campaigns/27940"]
+
+
+def test_scheduled_prodirect_uses_exact_program_catalog_and_items_only():
+    from urllib.parse import quote
+
+    target = "https://www.prodirectsport.es/products/example-academy?variant=51570311856341"
+    item = _item(
+        1, CampaignId="27940", CampaignName="ProDirect Sport ES", CatalogId="39300",
+        CatalogItemId="Exact-1", ImageUrl="https://cdn.shopify.com/s/files/1/0781/2900/4760/files/asset.png",
+        AdditionalImageUrls=[], Url="https://prodirectsportes.pxf.io/c/example?u=" + quote(target, safe=""),
+        StockAvailability="Y", Currency="EUR", CurrentPrice="32.00", Gtin="197593721396", Size="38",
+    )
+    mock = _Api(
+        campaigns=[{"CampaignId":"27940","ContractStatus":"Active"}],
+        catalogs=[{"Id":"39300","CampaignId":"27940","Currency":"EUR","ServiceAreas":["ES"],"Status":"ACTIVE"}],
+        items={"39300":[item]},
+    )
+    store = _Store()
     result = _run(mock, store, only_prodirect=True)
-    assert result["counts"]["imported"] == 0
+    assert result["counts"]["imported"] == 1
     assert result["counts"]["expired"] == 0
     assert result["counts"]["coupons"] == 0
-    assert not _products(store)
-    assert not any(
-        path.endswith(("/Catalogs", "/Items", "/Promotions", "/Ads", "/Deals"))
-        for path, _params in mock.calls
-    )
+    assert [path for path, _params in mock.calls] == [
+        "/Campaigns/27940", "/Catalogs/39300", "/Catalogs/39300/Items",
+    ]

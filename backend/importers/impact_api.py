@@ -1363,6 +1363,30 @@ def expire_missing(
     return expired
 
 
+def _exact_prodirect_program(client: ImpactClient) -> dict[str, Any]:
+    campaign = client.get_json(f"/Campaigns/{PRODIRECT_ES_CAMPAIGN}")
+    if clean_text(campaign.get("CampaignId")) != PRODIRECT_ES_CAMPAIGN:
+        raise ImpactApiError("ProDirect exact program ID not present in the partner API response")
+    if clean_text(campaign.get("ContractStatus")).casefold() != "active":
+        raise ImpactApiError("The partner API does not report an active ProDirect contract")
+    return campaign
+
+
+def _exact_prodirect_catalog(client: ImpactClient) -> dict[str, Any]:
+    catalog = client.get_json(f"/Catalogs/{PRODIRECT_ES_CATALOG}")
+    if (
+        clean_text(catalog.get("Id")) != PRODIRECT_ES_CATALOG
+        or clean_text(catalog.get("CampaignId")) != PRODIRECT_ES_CAMPAIGN
+    ):
+        raise ImpactApiError("ProDirect exact catalog ID or program does not match")
+    if clean_text(catalog.get("Status")).casefold() not in {"", "active"}:
+        raise ImpactApiError("The partner API does not report an active ProDirect catalog")
+    currency = resolve_currency(catalog.get("Currency"))
+    if currency and currency != "EUR":
+        raise ImpactApiError("The partner API does not report an EUR ProDirect catalog")
+    return catalog
+
+
 def run_impact_import(
     *,
     db: Any | None = None,
@@ -1404,22 +1428,23 @@ def run_impact_import(
 
     with ImpactClient(settings, transport=transport, sleeper=sleeper) as client:
         kept: list[tuple[dict[str, Any], MarketDecision]] = []
-        for _page, _payload, campaigns in client.iter_pages(
-            "/Campaigns",
-            "Campaigns",
-            {"InsertionOrderStatus": "Active"},
-        ):
-            for campaign in campaigns:
-                if only_prodirect and (
-                    settings.target_country != "es"
-                    or clean_text(campaign.get("CampaignId")) != PRODIRECT_ES_CAMPAIGN
-                ):
-                    continue
-                if not contract_is_active(campaign):
-                    continue
-                market = classify_campaign(campaign, settings)
-                if market is not None and clean_text(campaign.get("CampaignId")):
-                    kept.append((campaign, market))
+        if only_prodirect:
+            if settings.target_country != "es":
+                raise ImpactApiError("ProDirect is only enabled for the Spain market")
+            campaign = _exact_prodirect_program(client)
+            kept.append((campaign, _decision("es", ["es"], explicitly_global=False, allowlisted=True)))
+        else:
+            for _page, _payload, campaigns in client.iter_pages(
+                "/Campaigns",
+                "Campaigns",
+                {"InsertionOrderStatus": "Active"},
+            ):
+                for campaign in campaigns:
+                    if not contract_is_active(campaign):
+                        continue
+                    market = classify_campaign(campaign, settings)
+                    if market is not None and clean_text(campaign.get("CampaignId")):
+                        kept.append((campaign, market))
         counts["campaigns"] = len(kept)
         progress()
 
@@ -1431,19 +1456,25 @@ def run_impact_import(
         opened: list[str] = []
         for campaign, market in kept:
             campaign_id = clean_text(campaign.get("CampaignId"))
-            try:
-                catalog_pages = client.iter_pages(
-                    "/Catalogs",
-                    "Catalogs",
-                    {"CampaignId": campaign_id},
-                )
-                catalogs = []
-                for _page, _payload, rows in catalog_pages:
-                    catalogs.extend(rows)
-            except ImpactApiError:
-                catalog_errors += 1
-                logger.warning("Impact catalogs failed for one campaign")
-                continue
+            if only_prodirect:
+                catalog = _exact_prodirect_catalog(client)
+                if catalog not in choose_catalogs([catalog], market, settings):
+                    raise ImpactApiError("ProDirect API catalog does not authorize the Spain service area")
+                catalogs = [catalog]
+            else:
+                try:
+                    catalog_pages = client.iter_pages(
+                        "/Catalogs",
+                        "Catalogs",
+                        {"CampaignId": campaign_id},
+                    )
+                    catalogs = []
+                    for _page, _payload, rows in catalog_pages:
+                        catalogs.extend(rows)
+                except ImpactApiError:
+                    catalog_errors += 1
+                    logger.warning("Impact catalogs failed for one campaign")
+                    continue
             seen_by_campaign[campaign_id] = set()
             opened.append(campaign_id)
             for catalog in choose_catalogs(catalogs, market, settings):
@@ -1849,6 +1880,13 @@ def _background_run(client: Any, settings: ImpactSettings, only_prodirect: bool 
             on_progress=lambda snapshot: _touch_status(client, snapshot),
         )
         _mark_finished(client, result, error=None)
+        if only_prodirect:
+            logger.info(
+                "ProDirect source checks campaigns=%s catalogs=%s items=%s",
+                result["counts"].get("campaigns"),
+                result["counts"].get("catalogs"),
+                result["counts"].get("itemsSeen"),
+            )
         logger.info(
             "Impact import finished imported=%s skipped=%s",
             result["counts"].get("imported"),
@@ -1856,6 +1894,8 @@ def _background_run(client: Any, settings: ImpactSettings, only_prodirect: bool 
         )
     except Exception as exc:
         logger.warning("Impact import failed: %s", type(exc).__name__)
+        if only_prodirect and isinstance(exc, ImpactApiError):
+            logger.warning("ProDirect API prerequisite not met: %s", _public_error(exc, settings))
         try:
             _mark_finished(client, {}, error=_public_error(exc, settings))
         except Exception:
