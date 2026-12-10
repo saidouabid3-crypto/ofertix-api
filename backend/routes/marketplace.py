@@ -11,6 +11,8 @@ from services.review_service import review_service
 from schemas.marketplace_schema import MarketplaceValidationError
 from schemas.review_schema import CreateReviewRequest, ReviewOut
 
+from services.contribution_policy import require_for_upload
+
 router = APIRouter(prefix='/marketplace', tags=['marketplace'])
 service = MarketplaceService()
 
@@ -23,6 +25,7 @@ async def upload_marketplace_image(
     file: UploadFile = File(...),
     current_user: dict = Depends(require_active_user),
 ):
+    await asyncio.to_thread(require_for_upload, current_user["uid"])
     if not file.content_type or file.content_type not in _IMAGE_ALLOWED_TYPES:
         raise HTTPException(
             status_code=400,
@@ -116,6 +119,7 @@ async def list_marketplace_items(
 
 @router.post('/items')
 def create_marketplace_item(payload: Dict[str, Any], current_user: dict = Depends(require_active_user)):
+    require_for_upload(current_user["uid"])
     try:
         return service.create_item(payload, current_user=current_user)
     except MarketplaceValidationError as exc:
@@ -152,6 +156,7 @@ def _update_my_marketplace_item(
     payload: Dict[str, Any],
     current_user: dict,
 ):
+    require_for_upload(current_user["uid"])
     try:
         item = service.update_item(item_id, payload, current_user=current_user)
     except PermissionError as exc:

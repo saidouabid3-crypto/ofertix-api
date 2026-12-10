@@ -520,3 +520,28 @@ def test_community_rules_acceptance_is_current_and_account_scoped(monkeypatch):
         actor['uid'] = 'alice'
         monkeypatch.setattr(policy, 'VERSION', 'new')
         assert client.get(path).json()['accepted'] is False
+
+
+def test_staged_marketplace_gate_requires_current_agreement_before_writing(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routes import account, marketplace
+    from services import contribution_policy as policy
+
+    monkeypatch.setenv('REQUIRE_COMMUNITY_ACCEPTANCE_ON_UPLOAD', 'true')
+    monkeypatch.setattr(policy.firebase, 'db', _Db())
+    app = FastAPI()
+    app.include_router(account.router)
+    app.include_router(marketplace.router)
+    app.dependency_overrides[require_active_user] = lambda: {'uid': 'seller'}
+    writes = []
+    def create(payload, current_user):
+        writes.append(current_user['uid'])
+        return {'ok': True}
+    monkeypatch.setattr(marketplace.service, 'create_item', create)
+    with TestClient(app) as client:
+        assert client.post('/marketplace/items', json={}).status_code == 428
+        assert writes == []
+        assert client.post('/api/account/community-acceptance', json={'version': policy.VERSION}).status_code == 200
+        assert client.post('/marketplace/items', json={}).status_code == 200
+        assert writes == ['seller']

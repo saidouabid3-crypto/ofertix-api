@@ -1,5 +1,6 @@
 """Versioned, server-owned acceptance for user contributions."""
 
+import os
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
@@ -44,3 +45,14 @@ def accept(uid: str, version: str) -> dict:
     accepted_at = datetime.now(timezone.utc).isoformat()
     ref.set({"version": VERSION, "acceptedAt": accepted_at})
     return {"version": VERSION, "accepted": True, "acceptedAt": accepted_at}
+
+
+def require_for_upload(uid: str) -> None:
+    # Compatibility switch for the old Android builds. Enable only once all
+    # supported upload clients can display and record the agreement.
+    if os.getenv("REQUIRE_COMMUNITY_ACCEPTANCE_ON_UPLOAD", "").lower() not in {"true", "1"}:
+        return
+    if not status(uid)["accepted"]:
+        raise HTTPException(
+            428, detail={"code": "community_rules_required", "version": VERSION}
+        )

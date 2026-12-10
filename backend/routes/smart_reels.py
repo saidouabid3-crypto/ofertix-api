@@ -24,6 +24,8 @@ from services.cloudinary_upload_service import cloudinary_upload_service
 from services.block_service import blocked_ids, hides_author
 from services.smart_reel_service import smart_reel_service
 
+from services.contribution_policy import require_for_upload
+
 router = APIRouter(prefix='/smart-reels', tags=['Smart Reels'])
 
 _VIDEO_MAX_BYTES = 80 * 1024 * 1024
@@ -64,6 +66,7 @@ async def create_smart_reel(
     payload: SmartReelCreate,
     current_user: dict = Depends(require_active_user),
 ):
+    await asyncio.to_thread(require_for_upload, current_user["uid"])
     return smart_reel_service.create_reel(payload, current_user=current_user)
 
 
@@ -80,6 +83,7 @@ async def upload_smart_reel(
     product_id: Optional[str] = Form(None),
     current_user: dict = Depends(require_active_user),
 ):
+    await asyncio.to_thread(require_for_upload, current_user["uid"])
     if not video.content_type or not video.content_type.startswith('video/'):
         raise HTTPException(status_code=400, detail='Only video files are allowed')
 
@@ -128,6 +132,7 @@ async def update_smart_reel(
     payload: SmartReelUpdate,
     current_user: dict = Depends(require_active_user),
 ):
+    await asyncio.to_thread(require_for_upload, current_user["uid"])
     reel = smart_reel_service.update_reel(
         reel_id=reel_id,
         payload=payload,
