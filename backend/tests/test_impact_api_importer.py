@@ -2265,3 +2265,72 @@ def test_catalog_priority_env_can_put_usd_first():
     assert default_order == ["eur", "usd"]
     usd_first = [row[2]["Id"] for row in order_catalog_work(entries, _settings(catalog_priority=("USD",)))]
     assert usd_first == ["usd", "eur"]
+
+
+def test_prodirect_spain_qualifies_only_the_verified_euro_feed_and_resumes_after_partial_page():
+    from urllib.parse import quote
+
+    specs = [
+        ("3017620422003", "38"), ("036000291452", "39"),
+        ("4006381333931", "40"), ("5901234123457", "41"),
+        ("5012345678900", "42"),
+    ]
+    items = []
+    for i, (gtin, size) in enumerate(specs, start=1):
+        variant = f"5157031185634{i}"
+        target = f"https://www.prodirectsport.es/products/example-academy?variant={variant}"
+        items.append(_item(
+            i, CampaignId="27940", CampaignName="ProDirect Sport ES", CatalogId="39300",
+            CatalogItemId=f"Exact-{i}", Name="Nike Academy botas", Manufacturer="Nike",
+            ImageUrl="https://cdn.shopify.com/s/files/1/0781/2900/4760/files/asset.png",
+            AdditionalImageUrls=[], Url="https://prodirectsportes.pxf.io/c/example?u=" + quote(target, safe=""),
+            StockAvailability="Y", Currency="EUR", CurrentPrice="32.00", OriginalPrice="99.00",
+            Gtin=gtin, Size=size,
+        ))
+    def client():
+        return _Api(
+            campaigns=[{"CampaignId":"27940","CampaignName":"ProDirect Sport ES","ContractStatus":"Active"}],
+            catalogs=[
+                {"Id":"39300","CampaignId":"27940","Currency":"EUR","ServiceAreas":["ES"]},
+                {"Id":"39301","CampaignId":"27940","Currency":"USD","ServiceAreas":["US"]},
+            ],
+            items={"39300": items, "39301":[_item(99)]},
+        )
+    db = _Store()
+    a = client()
+    first = _run(a, db, settings=_settings(max_items=3,page_size=2))
+    assert a.item_pages() == ["1", "2"]
+    assert first["counts"]["imported"] == 3
+    assert {r["size"] for r in _products(db).values()} == {"38", "39", "40"}
+    assert all(r["newPrice"] == 32 and r["oldPrice"] == 0 and r["finalPriceInStore"] for r in _products(db).values())
+    cursor = db.docs[("import_state", "prodirect_es_catalog_cursor")]
+    assert (cursor["page"],cursor["skip"]) == (2,1)
+    b = client()
+    second = _run(b, db, settings=_settings(max_items=3,page_size=2))
+    assert b.item_pages() == ["2","3"]
+    assert second["counts"]["imported"] == 2
+    assert {r["size"] for r in _products(db).values()} == {"38","39","40","41","42"}
+    assert not any(r.get("isExpired") for r in _products(db).values())
+    cursor = db.docs[("import_state", "prodirect_es_catalog_cursor")]
+    assert (cursor["page"],cursor["skip"]) == (1,0)
+
+
+def test_scheduled_prodirect_sweep_does_not_touch_other_merchants():
+    mock = _Api(
+        campaigns=[{
+            "CampaignId": "38996", "CampaignName": "OPPO ES", "ContractStatus": "Active",
+            "ShippingRegions": ["ES"],
+        }],
+        catalogs=[{"Id": "1", "CampaignId": "38996", "Currency": "EUR"}],
+        items={"1": [_item(1)]},
+    )
+    store = _Store()
+    result = _run(mock, store, only_prodirect=True)
+    assert result["counts"]["imported"] == 0
+    assert result["counts"]["expired"] == 0
+    assert result["counts"]["coupons"] == 0
+    assert not _products(store)
+    assert not any(
+        path.endswith(("/Catalogs", "/Items", "/Promotions", "/Ads", "/Deals"))
+        for path, _params in mock.calls
+    )

@@ -56,13 +56,13 @@ PRODUCT_FIELDS = (
     "status", "visibleToUsers", "isExpired", "active", "isActive", "publicVisible",
     "countryCode", "country", "availableCountries", "shipsTo", "isExplicitlyGlobal",
     "affiliateUrl", "productUrl", "mobileAffiliateUrl",
-    "brand", "fingerprint",
+    "brand", "size", "gtin", "fingerprint",
     "qualityScore", "trustStatus", "qualityFlags", "catalogRankScore",
     "sourceTrustScoreAtImport", "riskLevel", "admissionStatus",
     "priceConfidence", "duplicateAction", "duplicateStatus", "hiddenAsDuplicate",
     "isHot", "featured", "rating", "reviewCount", "dealScore", "trustScore",
     "updatedAt", "createdAt", "importedAt",
-    "campaignId", "catalogId", "priceScale", "promoCode", "promoTitle",
+    "campaignId", "catalogId", "feedUpdatedAt", "priceAccuracy", "priceSource", "finalPriceInStore", "priceScale", "promoCode", "promoTitle",
 )
 
 COUPON_FIELDS = (

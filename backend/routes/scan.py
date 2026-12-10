@@ -13,6 +13,7 @@ client can show a friendly message in the user's language.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -23,6 +24,10 @@ from core.api_errors import localized_error_response
 from core.firebase import db
 from core.market_config import SUPPORTED_MARKETS, normalize_market
 from schemas.scan_schema import ScanRequest, ScanResponse
+from services.offer_comparison import canonical_gtin
+from services.public_product_service import (
+    is_usable_public_product, prepare_public_product, sanitize_public_product,
+)
 from utils.market_filter import item_available_for_country, normalize_item_market_fields
 from utils.product_standard import normalize_product
 
@@ -90,6 +95,28 @@ def _best_query(item: dict[str, Any]) -> str:
     return query or name or brand
 
 
+def _exact_prodirect_offers(code: str, market: str) -> list[dict[str, Any]]:
+    gtin = canonical_gtin(code)
+    if db is None or market != "es" or gtin is None:
+        return []
+    exact = db.collection("products").where("gtin", "==", gtin).limit(25)
+    results = []
+    for doc in exact.stream():
+        raw = {**(doc.to_dict() or {}), "id": doc.id}
+        if (
+            raw.get("source") != "impact_api"
+            or str(raw.get("campaignId")) != "27940"
+            or str(raw.get("catalogId")) != "39300"
+            or raw.get("gtin") != gtin
+            or raw.get("currency") != "EUR"
+        ):
+            continue
+        item = prepare_public_product(raw, market)
+        if is_usable_public_product(item, market):
+            results.append(sanitize_public_product(item))
+    return results[:20]
+
+
 @router.get("/health")
 async def scan_health() -> dict[str, str]:
     return {"status": "ok", "service": "ofertix-scan"}
@@ -118,6 +145,17 @@ async def scan_product(request: ScanRequest, http_request: Request) -> Any:
 
     try:
         try:
+            exact = await asyncio.to_thread(_exact_prodirect_offers, code, market)
+        except Exception:
+            logger.warning("Exact ProDirect lookup unavailable; continuing with the catalog")
+            exact = []
+        if exact:
+            return ScanResponse(
+                code=code, query=_best_query(exact[0]), country=market,
+                currency=currency, count=len(exact), products=exact,
+            )
+
+        try:
             docs = (
                 db.collection("products")
                 .where("visibleToUsers", "==", True)
@@ -134,6 +172,10 @@ async def scan_product(request: ScanRequest, http_request: Request) -> Any:
         for doc in docs:
             raw = doc.to_dict() or {}
             raw["id"] = doc.id
+            # Never let the legacy bounded scan revive a stale or inexact
+            # ProDirect listing. This merchant uses the exact lookup above.
+            if raw.get("source") == "impact_api" and str(raw.get("campaignId")) == "27940":
+                continue
             item = normalize_product(
                 normalize_item_market_fields(raw, fallback_country=market),
                 fallback_country=market,
