@@ -1373,7 +1373,7 @@ def _exact_prodirect_program(client: ImpactClient) -> dict[str, Any]:
 
 
 def _exact_prodirect_catalog(client: ImpactClient) -> dict[str, Any]:
-    catalog = client.get_json(f"/Catalogs/{PRODIRECT_ES_CATALOG}")
+    catalog = client.get_json(f"/Catalogs/{PRODIRECT_ES_CATALOG}", {"IrVersion": 12})
     if (
         clean_text(catalog.get("Id")) != PRODIRECT_ES_CATALOG
         or clean_text(catalog.get("CampaignId")) != PRODIRECT_ES_CAMPAIGN
@@ -1520,7 +1520,10 @@ def run_impact_import(
                 incomplete.add(campaign_id)
             try:
                 item_pages = client.iter_pages(
-                    f"/Catalogs/{quote(catalog_id, safe='')}/Items", "Items", start_page=first_page
+                    f"/Catalogs/{quote(catalog_id, safe='')}/Items",
+                    "Items",
+                    {"IrVersion": 12} if pd else None,
+                    start_page=first_page,
                 )
                 for page, page_payload, items in item_pages:
                     raw_count = len(items)

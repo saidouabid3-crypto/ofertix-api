@@ -2363,3 +2363,5 @@ def test_scheduled_prodirect_uses_exact_program_catalog_and_items_only():
     assert [path for path, _params in mock.calls] == [
         "/Campaigns/27940", "/Catalogs/39300", "/Catalogs/39300/Items",
     ]
+    assert mock.calls[0][1].get("IrVersion") is None
+    assert [params.get("IrVersion") for _, params in mock.calls[1:]] == ["12", "12"]
