@@ -3,7 +3,7 @@ from typing import Optional
 from uuid import uuid4
 
 from core.firebase import db
-from services.reel_visibility import is_public_feed_reel
+from services.reel_visibility import invalidate_reel_feed, is_public_feed_reel
 
 
 class SmartReelRepository:
@@ -47,6 +47,8 @@ class SmartReelRepository:
             'updated_at': now,
         }
         self.collection.document(reel_id).set(reel)
+        if is_public_feed_reel(reel):
+            invalidate_reel_feed()
         return self._normalize_reel(reel)
 
     def update(self, reel_id: str, data: dict, actor_id: str = 'mobile_user') -> Optional[dict]:
@@ -86,6 +88,8 @@ class SmartReelRepository:
 
         clean_data['updated_at'] = datetime.utcnow().isoformat()
         doc_ref.update(clean_data)
+        if existing.get('status') == 'approved':
+            invalidate_reel_feed()
 
         updated = doc_ref.get().to_dict() or {}
         updated['id'] = updated.get('id') or reel_id
@@ -107,7 +111,9 @@ class SmartReelRepository:
             'status': 'deleted',
             'deleted_at': datetime.utcnow().isoformat(),
             'updated_at': datetime.utcnow().isoformat(),
+            'visibleToUsers': False,
         })
+        invalidate_reel_feed()
         return True
 
 
@@ -145,10 +151,10 @@ class SmartReelRepository:
 
     def list_feed(self, limit: int = 10, cursor: Optional[str] = None, viewer_id: Optional[str] = None) -> tuple[list[dict], Optional[str], bool]:
         limit = max(1, min(limit, 20))
-        from services.ttl_cache import cached, owner_id
+        from services.ttl_cache import cached, default_ttl, owner_id
 
         query = self.collection.where('status', '==', 'approved').limit(120)
-        docs = cached(f'reels_approved:{owner_id(self.collection)}', lambda: list(query.stream()))
+        docs = cached(f'reels_approved:{owner_id(self.collection)}', lambda: list(query.stream()), ttl=min(60, default_ttl()))
         items = []
         for doc in docs:
             data = doc.to_dict() or {}
@@ -278,8 +284,8 @@ class SmartReelRepository:
         report_ref = self.reports_collection.document(report_id)
         now = datetime.utcnow().isoformat()
 
+        reel_data = reel_doc.to_dict() or {}
         if report_ref.get().exists:
-            reel_data = reel_doc.to_dict() or {}
             return {
                 'already_reported': True,
                 'reports': int(reel_data.get('reports', 0)),
@@ -287,10 +293,10 @@ class SmartReelRepository:
 
         report_ref.set({
             'reel_id': reel_id,
+            'reel_title': str(reel_data.get('title') or '')[:160],
             'viewer_id': viewer_id,
             'created_at': now,
         })
-        reel_data = reel_doc.to_dict() or {}
         new_reports = int(reel_data.get('reports', 0)) + 1
         self.collection.document(reel_id).update({
             'reports': new_reports,

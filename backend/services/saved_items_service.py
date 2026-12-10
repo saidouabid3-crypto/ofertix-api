@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException
+from firebase_admin import firestore
 
 from core.firebase import db
 
@@ -105,3 +106,34 @@ def save_fcm_token(uid: str, token: str, platform: str) -> dict[str, Any]:
         merge=True,
     )
     return {"ok": True}
+
+
+def _fcm_removal_patch(data: dict[str, Any], token: str) -> dict[str, Any]:
+    changes: dict[str, Any] = {}
+    if data.get("fcmToken") == token:
+        changes["fcmToken"] = firestore.DELETE_FIELD
+        changes["fcmTokenUpdatedAt"] = firestore.DELETE_FIELD
+    old_tokens = data.get("fcmTokens")
+    if isinstance(old_tokens, list) and token in old_tokens:
+        changes["fcmTokens"] = firestore.ArrayRemove([token])
+    return changes
+
+
+def detach_fcm_token(uid: str, token: str) -> dict[str, Any]:
+    clean = token.strip()
+    if not 10 <= len(clean) <= 4096:
+        raise HTTPException(status_code=400, detail="Invalid device token")
+    database = _require_db()
+    ref = database.collection("users").document(uid)
+
+    @firestore.transactional
+    def detach(tx):
+        doc = ref.get(transaction=tx)
+        if not doc.exists:
+            return False
+        changes = _fcm_removal_patch(doc.to_dict() or {}, clean)
+        if changes:
+            tx.update(ref, changes)
+        return bool(changes)
+
+    return {"ok": True, "removed": detach(database.transaction())}

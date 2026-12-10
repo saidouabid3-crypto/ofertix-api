@@ -306,7 +306,10 @@ def test_products_stale_cache_marked_degraded(monkeypatch):
     asyncio.run(prod_routes.get_products(country=country_input, limit=display_limit, page=1))
 
     # Expire fresh — use the exact key the route builds
-    key = fresh_cache.build_key('products', country=market, page=1, limit=display_limit)
+    key = fresh_cache.build_key(
+        'products', market_currency_policy=prod_routes.CATALOG_MARKET_CURRENCY_POLICY,
+        country=market, page=1, limit=display_limit,
+    )
     entry = fresh_cache._mem.get(key)
     assert entry is not None, f"Cache should have been primed for key={key!r}"
     entry.mono_expires = 0.0

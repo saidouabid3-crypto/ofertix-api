@@ -700,3 +700,16 @@ def test_reel_social_reads_follow_the_page_not_the_candidate_list():
     assert len(items) == 5
     assert len(social) <= 5 * 3
     assert len(social) < 40
+
+
+def test_slim_listing_preserves_public_offer_evidence():
+    fields = {
+        "gtin": "4006381333931", "mpn": "MODEL-42", "priceAccuracy": "catalog",
+        "priceSource": "impact_catalog_api", "finalPriceInStore": True,
+        "priceNote": "Shipping is not included", "compareAtCurrency": "USD",
+        "oldPriceCurrency": "USD", "stockAvailability": "in_stock",
+        "feedUpdatedAt": "2026-12-09T12:00:00Z",
+    }
+    assert listing.slim_product({"id": "test", **fields, "internalNote": "private"}) == {
+        "id": "test", **fields,
+    }

@@ -49,14 +49,16 @@ REBUILD_DELAY_SECONDS = 3.0
 PRODUCT_FIELDS = (
     "name", "title", "fullTitle", "description",
     "image", "mainImage", "imageUrl", "images",
-    "newPrice", "oldPrice", "price", "discount", "currency", "currencyCode",
+    "newPrice", "oldPrice", "price", "discount", "currency", "currencyCode", "currency_code",
     "store", "source", "normalizedStore",
     "category", "categoryGroup", "categoryName", "categoryPath", "normalizedCategory",
     "categoryConfidence", "categoryReason",
     "status", "visibleToUsers", "isExpired", "active", "isActive", "publicVisible",
     "countryCode", "country", "availableCountries", "shipsTo", "isExplicitlyGlobal",
     "affiliateUrl", "productUrl", "mobileAffiliateUrl",
-    "brand", "fingerprint",
+    "brand", "size", "gtin", "upc", "ean", "ean13", "barcode", "sku", "mpn", "code", "asin", "fingerprint",
+    "priceAccuracy", "priceSource", "finalPriceInStore", "priceNote",
+    "compareAtCurrency", "oldPriceCurrency", "stockAvailability", "feedUpdatedAt",
     "qualityScore", "trustStatus", "qualityFlags", "catalogRankScore",
     "sourceTrustScoreAtImport", "riskLevel", "admissionStatus",
     "priceConfidence", "duplicateAction", "duplicateStatus", "hiddenAsDuplicate",
@@ -136,6 +138,15 @@ class _Memory:
     def index(self) -> tuple[list[dict[str, Any]] | None, bool]:
         with self._lock:
             return self._view(self._index, self._index_at)
+
+    def index_revision(self) -> float | None:
+        """A cheap marker for the exact in-memory search snapshot."""
+        import time
+
+        with self._lock:
+            if self._index is None or time.monotonic() - self._index_at >= STALE_SECONDS:
+                return None
+            return self._index_at
 
     def coupons(self) -> tuple[list[dict[str, Any]] | None, bool]:
         with self._lock:
@@ -442,6 +453,10 @@ def _load_shards(client: Any) -> list[dict[str, Any]] | None:
             return None
         rows.extend(item for item in items if isinstance(item, dict))
     return rows
+
+
+def search_index_revision() -> float | None:
+    return _memory.index_revision()
 
 
 def memory_index() -> list[dict[str, Any]] | None:

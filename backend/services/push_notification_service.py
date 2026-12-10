@@ -75,9 +75,14 @@ class PushNotificationService:
         old_price: float,
         new_price: float,
         currency: str,
+        recipient_uid: str | None = None,
     ) -> int:
         try:
-            user_ids = await asyncio.to_thread(self._collect_interested_users, product_id)
+            user_ids = (
+                {recipient_uid} if recipient_uid else set()
+            ) if recipient_uid is not None else await asyncio.to_thread(
+                self._collect_interested_users, product_id
+            )
         except Exception as exc:
             logger.warning("notify_price_drop: failed to collect users: %s", exc)
             return 0

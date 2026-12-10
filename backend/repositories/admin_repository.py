@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from core.firebase import db
 from repositories.marketplace_repository import is_public_marketplace_item
+from services.reel_visibility import invalidate_reel_feed
 from utils.country_intelligence import GLOBAL_CODES, enrich_country_fields, normalize_country
 
 
@@ -490,7 +491,16 @@ class AdminRepository:
         before_status = None
         if doc.exists:
             before_status = (doc.to_dict() or {}).get('status')
-        ref.update({'status': new_status, 'updatedAt': _now_iso(), 'adminModeratedAt': _now_iso()})
+        now = _now_iso()
+        ref.update({
+            'status': new_status,
+            'visibleToUsers': new_status == 'approved',
+            'publicationPolicy': 'manual_moderation',
+            'updatedAt': now,
+            'updated_at': now,
+            'adminModeratedAt': now,
+        })
+        invalidate_reel_feed()
         self._write_admin_log(
             action=f'reel_{new_status}',
             target_type='reel',
@@ -658,15 +668,15 @@ class AdminRepository:
                     reports.append({
                         'id': doc.id,
                         'reportType': collection_types.get(coll_name, coll_name),
-                        'targetId': data.get('reelId') or data.get('itemId') or data.get('productId') or data.get('targetId'),
-                        'targetTitle': data.get('reelTitle') or data.get('itemTitle') or data.get('productName') or data.get('targetTitle'),
-                        'reporterId': data.get('reporterId') or data.get('userId') or data.get('uid'),
+                        'targetId': data.get('reelId') or data.get('itemId') or data.get('productId') or data.get('targetId') or data.get('reel_id'),
+                        'targetTitle': data.get('reelTitle') or data.get('itemTitle') or data.get('productName') or data.get('targetTitle') or data.get('reel_title'),
+                        'reporterId': data.get('reporterId') or data.get('userId') or data.get('uid') or data.get('viewer_id'),
                         'reporterName': data.get('reporterName') or data.get('userName'),
                         'reason': data.get('reason'),
                         'status': data.get('status') or 'open',
                         'adminNote': data.get('adminNote') or data.get('note'),
-                        'createdAt': _ts(data.get('createdAt')),
-                        'updatedAt': _ts(data.get('updatedAt')),
+                        'createdAt': _ts(data.get('createdAt') or data.get('created_at')),
+                        'updatedAt': _ts(data.get('updatedAt') or data.get('updated_at')),
                     })
             except Exception:
                 pass

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 
 from fastapi import Header, HTTPException
 from firebase_admin import auth as firebase_auth
@@ -9,7 +10,7 @@ from firebase_admin import auth as firebase_auth
 from core.firebase import db  # noqa: F401
 
 
-def require_user(authorization: str | None = Header(default=None)) -> dict:
+def _verified_user_claims(authorization: str | None, *, check_revoked: bool = False) -> dict:
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
     parts = authorization.split(" ", 1)
@@ -19,9 +20,16 @@ def require_user(authorization: str | None = Header(default=None)) -> dict:
     if not token:
         raise HTTPException(status_code=401, detail="Empty Firebase token")
     try:
-        decoded = firebase_auth.verify_id_token(token)
+        decoded = (
+            firebase_auth.verify_id_token(token, check_revoked=True)
+            if check_revoked else firebase_auth.verify_id_token(token)
+        )
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid or expired Firebase token")
+    return decoded
+
+
+def _user_from_claims(decoded: dict) -> dict:
     uid = decoded.get("uid")
     if not uid:
         raise HTTPException(status_code=401, detail="Invalid Firebase user")
@@ -31,6 +39,20 @@ def require_user(authorization: str | None = Header(default=None)) -> dict:
         "name": decoded.get("name") or "",
         "picture": decoded.get("picture") or "",
     }
+
+
+def require_user(authorization: str | None = Header(default=None)) -> dict:
+    return _user_from_claims(_verified_user_claims(authorization))
+
+
+async def require_recent_user(authorization: str | None = Header(default=None)) -> dict:
+    """Confirm recent sign-in for irreversible self-service actions."""
+    decoded = await asyncio.to_thread(_verified_user_claims, authorization, check_revoked=True)
+    auth_time = decoded.get("auth_time")
+    now = int(time.time())
+    if type(auth_time) is not int or not now - 300 <= auth_time <= now + 30:
+        raise HTTPException(status_code=403, detail="RECENT_SIGN_IN_REQUIRED")
+    return _user_from_claims(decoded)
 
 
 def optional_user(authorization: str | None = Header(default=None)) -> dict | None:

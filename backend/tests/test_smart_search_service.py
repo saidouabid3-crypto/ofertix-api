@@ -742,7 +742,7 @@ def test_search_route_ranks_the_whole_snapshot(monkeypatch):
             "status": "active",
             "visibleToUsers": True,
             "newPrice": 10,
-            "currency": "USD",
+            "currency": "EUR",
             "discount": 80,
             "trustStatus": "trusted",
             "qualityScore": 90,
@@ -803,3 +803,142 @@ def test_search_route_ranks_the_whole_snapshot(monkeypatch):
     assert "revel-c3" in ids
     assert result["products"][0]["store"] == "DHgate"
     assert len(ids) == 30
+
+
+def test_coffee_maker_requires_product_evidence_even_when_other_items_rank_high():
+    car = _product(id='car', name='SEAT LEÓN', description='Viaja por carretera',
+                   category='automotive', discount=90, public_rank=100)
+    coffee = _product(id='coffee', name='Café molido', description='Apto para cafetera',
+                      category='food', public_rank=100)
+    appliance = _product(id='maker', name='DeLonghi espresso machine', category='kitchen')
+    assert rank_search_results([car, coffee], query='cafetera')['ranked_products'] == []
+    for sort in ('smart', 'price_asc', 'discount_desc'):
+        result = rank_search_results([car, coffee, appliance], query='cafetera', sort_mode=sort)
+        assert [p['id'] for p in result['ranked_products']] == ['maker']
+
+
+def test_headphones_do_not_match_chargers_or_replace_a_model_with_another_brand():
+    rows = [
+        _product(id='charger', name='OPPO SUPERVOOC 45W Charger',
+                 description='Compatible con auriculares', category='electronics'),
+        _product(id='bose', name='Bose QuietComfort Headphones', category='electronics'),
+        _product(id='apple', name='Apple AirPods Pro 2', category='electronics'),
+    ]
+    assert {p['id'] for p in rank_search_results(rows, query='auriculares')['ranked_products']} == {'bose', 'apple'}
+    assert [p['id'] for p in rank_search_results(rows, query='airpods')['ranked_products']] == ['apple']
+
+
+def test_specific_search_requires_model_number_and_storage_and_is_not_an_accessory_search():
+    rows = [
+        _product(id='14', name='Apple iPhone 14 128GB', category='phones'),
+        _product(id='256', name='Apple iPhone 15 256GB', category='phones'),
+        _product(id='128', name='Apple iPhone 15 128GB', category='phones'),
+        _product(id='case', name='Funda para iPhone 15 128GB', category='phones'),
+    ]
+    result = rank_search_results(rows, query='iPhone 15 128 GB')
+    assert [p['id'] for p in result['ranked_products']] == ['128']
+    result = rank_search_results(rows, query='funda iphone 15')
+    assert [p['id'] for p in result['ranked_products']] == ['case']
+
+
+def test_es_search_does_not_mix_currency_or_include_unrelated_titles(monkeypatch):
+    from services import listing_snapshot
+    rows = [
+        dict(_product(id='car', name='SEAT LEÓN', description='Carretera', category='automotive'),
+             currency='EUR'),
+        dict(_product(id='eur', name='Cafetera italiana', price=29.50), currency='EUR'),
+        dict(_product(id='usd', name='Cafetera italiana', price=9.50), currency='USD'),
+        _product(id='missing', name='Cafetera italiana', price=5.00),
+        dict(_product(id='conflict', name='Cafetera italiana', price=7.00),
+             currency='EUR', currencyCode='USD'),
+    ]
+    monkeypatch.setattr(listing_snapshot, 'search_index', lambda _db: rows)
+    monkeypatch.setattr(product_routes, 'prepare_public_product', lambda raw, _market: dict(raw))
+    monkeypatch.setattr(product_routes, 'is_usable_public_product', lambda _p, _market: True)
+    monkeypatch.setattr(product_routes, 'load_catalog_config', lambda: {})
+    monkeypatch.setattr(product_routes, 'evaluate_public_product',
+                        lambda _p, _config: {'visible': True, 'rankScore': 90})
+    data = asyncio.run(product_routes.search_products(
+        product_routes.ProductSearchRequest(query='cafetera', country='es', sort='price_asc')
+    ))
+    assert data['currency'] == 'EUR'
+    assert data['relevanceVersion'] == 2
+    assert [p['id'] for p in data['products']] == ['eur']
+    assert data['filters']['priceRange'] == {'min': 29.50, 'max': 29.50}
+
+
+@pytest.mark.parametrize('query,title', [
+    ('OPPO Reno13 F 8GB 256GB', 'OPPO Reno13 F 5G 8 GB RAM + 256 GB ROM Graphite Grey'),
+    ('OPPO SUPERVOOC 45 W Charger', 'OPPO SUPERVOOC 45W Charger'),
+])
+def test_exact_catalog_product_accepts_compact_or_spaced_units(query, title):
+    assert [p['id'] for p in rank_search_results([_product(name=title)], query=query)['ranked_products']] == ['p1']
+
+
+def test_model_digit_cannot_substitute_for_the_requested_capacity():
+    rows = [_product(name='Phone Model 8 with 256 GB')]
+    assert rank_search_results(rows, query='phone model 8 GB')['ranked_products'] == []
+
+
+def test_search_reuses_public_pool_until_catalog_or_visibility_changes(monkeypatch):
+    from collections import OrderedDict
+    from services import listing_snapshot
+
+    revision = [10.0]
+    calls = []
+    first = dict(_product(id='eur', name='Cafetera italiana'), currency='EUR')
+    foreign = dict(_product(id='skip', name='Cafetera italiana'), currency='USD')
+    monkeypatch.setattr(listing_snapshot, 'search_index_revision', lambda: revision[0])
+    monkeypatch.setattr(listing_snapshot, 'search_index', lambda db: [first, foreign])
+    monkeypatch.setattr(product_routes, '_SEARCH_POOLS', OrderedDict())
+
+    def prepare(raw, market):
+        calls.append((raw['id'], market))
+        return dict(raw, internalNotes='keep private')
+
+    monkeypatch.setattr(product_routes, 'prepare_public_product', prepare)
+    monkeypatch.setattr(product_routes, 'is_usable_public_product', lambda p, market: True)
+    monkeypatch.setattr(product_routes, 'evaluate_public_product',
+                        lambda p, config: {'visible': not config.get('hide'), 'rankScore': 90})
+
+    assert product_routes._search_candidates('es', {})[0]['id'] == 'eur'
+    assert 'internalNotes' not in product_routes._search_candidates('es', {})[0]
+    assert calls == [('eur', 'es')]
+    assert product_routes._search_candidates('es', {'hide': True}) == []
+    first['newPrice'] = 1.99
+    revision[0] += 1
+    assert product_routes._search_candidates('es', {})[0]['newPrice'] == 1.99
+    assert calls == [('eur', 'es')] * 3
+
+
+def test_search_sample_is_not_pinned_during_snapshot_warmup(monkeypatch):
+    from services import listing_snapshot
+
+    monkeypatch.setattr(listing_snapshot, 'search_index_revision', lambda: None)
+    monkeypatch.setattr(listing_snapshot, 'search_index', lambda db: None)
+    monkeypatch.setattr(listing_snapshot, 'schedule_rebuild', lambda db: None)
+    samples = iter([[{'id': 'first'}], [{'id': 'next'}]])
+    monkeypatch.setattr(listing_snapshot, 'fast_sample', lambda db: next(samples))
+    monkeypatch.setattr(product_routes, '_prepare_search_candidates', lambda rows, market, config: rows)
+
+    assert product_routes._search_candidates('es', {}) == [{'id': 'first'}]
+    assert product_routes._search_candidates('es', {}) == [{'id': 'next'}]
+
+
+@pytest.mark.parametrize('digits', ['٤٥', '۴۵'])
+def test_localized_digits_match_the_exact_wattage(digits):
+    rows = [
+        _product(id='wrong-wattage', name='OPPO SUPERVOOC 65W Charger'),
+        _product(id='correct-wattage', name='OPPO SUPERVOOC 45W Charger'),
+    ]
+    result = rank_search_results(rows, query=f'OPPO SUPERVOOC {digits} W Charger')
+    assert [p['id'] for p in result['ranked_products']] == ['correct-wattage']
+
+
+def test_arabic_product_type_with_diacritics_matches_unvowelled_catalog():
+    rows = [
+        _product(id='unrelated', name='شاحن 45W'),
+        _product(id='headphones', name='سماعات بلوتوث'),
+    ]
+    result = rank_search_results(rows, query='سَمّاعات')
+    assert [p['id'] for p in result['ranked_products']] == ['headphones']

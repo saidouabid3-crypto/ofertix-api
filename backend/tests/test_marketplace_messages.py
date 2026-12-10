@@ -20,6 +20,12 @@ class _Doc:
         value = self._collection.data.get(self.id)
         return dict(value) if value is not None else None
 
+    def delete(self):
+        self._collection.data.pop(self.id, None)
+
+    def update(self, value):
+        self.set(value, merge=True)
+
     def set(self, value, merge=False):
         if merge:
             current = dict(self._collection.data.get(self.id) or {})
@@ -403,3 +409,139 @@ def test_delete_for_me_route_requires_auth():
     assert delete_route is not None, 'delete-for-me route missing'
     deps = {d.call for d in delete_route.dependant.dependencies}
     assert require_active_user in deps
+
+
+def test_block_prevents_new_messages_both_ways_and_preserves_chat_history(monkeypatch):
+    from services.block_service import create_block, delete_block
+    import core.firebase
+
+    repo, fake_db = _repo(monkeypatch)
+    monkeypatch.setattr(core.firebase, 'db', fake_db)
+    buyer, seller = {'uid': 'buyer-1'}, {'uid': 'seller-1'}
+    conversation = repo.start_marketplace_conversation('listing-1', 'Before', buyer)
+    cid = conversation['id']
+    create_block(seller['uid'], buyer['uid'])
+
+    with pytest.raises(PermissionError, match='conversation is unavailable'):
+        repo.start_marketplace_conversation('listing-1', 'After', buyer)
+    for member in [buyer, seller]:
+        with pytest.raises(PermissionError, match='conversation is unavailable'):
+            repo.add_message(cid, member['uid'], 'Member', 'After')
+    assert [m['text'] for m in repo.list_messages(cid, buyer)] == ['Before']
+
+    delete_block(seller['uid'], buyer['uid'])
+    assert repo.add_message(cid, buyer['uid'], 'Buyer', 'Unblocked')['text'] == 'Unblocked'
+
+
+def test_reel_messages_use_the_same_block_policy_as_direct_messages(monkeypatch):
+    from types import SimpleNamespace
+    from repositories import message_repository as messages_module
+    from services import smart_reel_service as reels_module
+    from services.block_service import create_block
+    import core.firebase
+
+    repo, fake_db = _repo(monkeypatch)
+    monkeypatch.setattr(core.firebase, 'db', fake_db)
+    monkeypatch.setattr(messages_module, 'message_repository', repo)
+    monkeypatch.setattr(reels_module, 'db', fake_db)
+    monkeypatch.setattr(reels_module.smart_reel_repository, 'get_by_id',
+                        lambda _rid: {'creator_id': 'seller-1', 'status': 'approved'})
+    service = reels_module.smart_reel_service
+    payload = SimpleNamespace(text='Hello')
+    buyer = {'uid': 'buyer-1', 'name': 'Buyer'}
+    assert service.send_message('reel-1', payload, buyer)['creator_id'] == 'seller-1'
+    create_block('seller-1', 'buyer-1')
+    with pytest.raises(PermissionError, match='conversation is unavailable'):
+        service.send_message('reel-1', payload, buyer)
+
+
+def test_reel_report_carries_target_reporter_and_date_into_admin_queue(monkeypatch):
+    from repositories import admin_repository as admin_module
+    from repositories import smart_reel_repository as reels_module
+
+    fake_db = _Db()
+    monkeypatch.setattr(admin_module, 'db', fake_db)
+    monkeypatch.setattr(reels_module, 'db', fake_db)
+    reel = fake_db.collection('smart_reels').document('reel-9')
+    reel.set({'title': 'Kitchen offer', 'reports': 0})
+    repo = reels_module.SmartReelRepository()
+    assert repo.report_once('reel-9', 'member-1')['reports'] == 1
+    assert repo.report_once('reel-9', 'member-1')['already_reported'] is True
+
+    report, = admin_module.AdminRepository().list_reports()['reports']
+    assert report['reportType'] == 'reel_report'
+    assert report['targetId'] == 'reel-9'
+    assert report['targetTitle'] == 'Kitchen offer'
+    assert report['reporterId'] == 'member-1'
+    assert report['createdAt']
+
+
+def test_legacy_reel_report_still_has_target_reporter_and_date(monkeypatch):
+    from repositories import admin_repository as admin_module
+
+    fake_db = _Db()
+    monkeypatch.setattr(admin_module, 'db', fake_db)
+    fake_db.collection('reel_reports').document('legacy-1').set({
+        'reel_id': 'reel-4',
+        'viewer_id': 'member-2',
+        'created_at': '2026-12-10T12:00:00',
+    })
+    report, = admin_module.AdminRepository().list_reports()['reports']
+    assert (report['targetId'], report['reporterId'], report['createdAt']) == (
+        'reel-4', 'member-2', '2026-12-10T12:00:00',
+    )
+
+
+def test_community_rules_acceptance_is_current_and_account_scoped(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routes import account
+    from services import contribution_policy as policy
+
+    db = _Db()
+    monkeypatch.setattr(policy.firebase, 'db', db)
+    app = FastAPI()
+    app.include_router(account.router)
+    actor = {'uid': 'alice'}
+    path = '/api/account/community-acceptance'
+    with TestClient(app) as client:
+        assert client.get(path).status_code == 401
+        app.dependency_overrides[require_active_user] = lambda: actor
+        assert client.get(path).json()['accepted'] is False
+        assert client.post(path, json={'version': 'old'}).status_code == 409
+        assert client.post(path, json={'version': policy.VERSION, 'uid': 'bob'}).status_code == 422
+        accepted = client.post(path, json={'version': policy.VERSION}).json()
+        assert accepted['accepted'] is True
+        assert accepted['acceptedAt']
+        assert client.post(path, json={'version': policy.VERSION}).json() == accepted
+        assert client.get(path).json() == accepted
+        actor['uid'] = 'bob'
+        assert client.get(path).json()['accepted'] is False
+        actor['uid'] = 'alice'
+        monkeypatch.setattr(policy, 'VERSION', 'new')
+        assert client.get(path).json()['accepted'] is False
+
+
+def test_staged_marketplace_gate_requires_current_agreement_before_writing(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routes import account, marketplace
+    from services import contribution_policy as policy
+
+    monkeypatch.setenv('REQUIRE_COMMUNITY_ACCEPTANCE_ON_UPLOAD', 'true')
+    monkeypatch.setattr(policy.firebase, 'db', _Db())
+    app = FastAPI()
+    app.include_router(account.router)
+    app.include_router(marketplace.router)
+    app.dependency_overrides[require_active_user] = lambda: {'uid': 'seller'}
+    writes = []
+    def create(payload, current_user):
+        writes.append(current_user['uid'])
+        return {'ok': True}
+    monkeypatch.setattr(marketplace.service, 'create_item', create)
+    with TestClient(app) as client:
+        assert client.post('/marketplace/items', json={}).status_code == 428
+        assert writes == []
+        assert client.post('/api/account/community-acceptance', json={'version': policy.VERSION}).status_code == 200
+        assert client.post('/marketplace/items', json={}).status_code == 200
+        assert writes == ['seller']

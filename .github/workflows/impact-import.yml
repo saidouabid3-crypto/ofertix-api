@@ -17,7 +17,21 @@ jobs:
           https://ofertix-api.onrender.com/health/ready
 
       - name: Start the Impact import
-        run: >-
-          curl --fail --show-error -X POST
-          -H "X-Job-Secret: ${{ secrets.ALVENOOK_JOB_SECRET }}"
-          https://ofertix-api.onrender.com/api/jobs/import-impact
+        env:
+          JOB_SECRET: ${{ secrets.ALVENOOK_JOB_SECRET }}
+        shell: bash
+        run: |
+          if [[ -z "$JOB_SECRET" ]]; then
+            echo "::error::GitHub Actions secret ALVENOOK_JOB_SECRET is not configured."
+            exit 1
+          fi
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --connect-timeout 20 --max-time 40 --request POST \
+            --header "X-Job-Secret: $JOB_SECRET" \
+            https://ofertix-api.onrender.com/api/jobs/import-impact)
+          echo "Impact trigger HTTP status: $status"
+          if [[ ! "$status" =~ ^2[0-9]{2}$ ]]; then
+            echo "::error::Impact trigger HTTP $status; inspect the corresponding Render request."
+            exit 1
+          fi
+          echo "Trigger accepted; this does not verify catalog import completion."

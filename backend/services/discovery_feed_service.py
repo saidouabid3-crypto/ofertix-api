@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -11,7 +12,13 @@ from google.api_core.exceptions import FailedPrecondition
 from core.firebase import db
 from core.market_config import SUPPORTED_MARKETS, normalize_market
 from services.catalog_edge_cache import safe_stream
-from services.public_product_service import is_usable_public_product, prepare_public_product
+from utils.market_filter import item_available_for_country, normalize_item_market_fields
+from services.public_product_service import (
+    has_explicit_catalog_currency,
+    is_usable_public_product,
+    prepare_public_product,
+    sanitize_public_product,
+)
 
 _QUARANTINED = {'quarantined', 'blocked', 'rejected', 'hidden'}
 _URL_TRACKING_PARAMS = {
@@ -321,7 +328,15 @@ def _real_discount_ratio(item: dict[str, Any]) -> float:
     """Share of a real original price above the current price. Never invent one."""
     old = _number(item.get('oldPrice') or item.get('originalPrice') or item.get('original_price'))
     new = _number(item.get('newPrice') or item.get('price'))
-    if old > new > 0:
+    currency = str(item.get('currency') or '').strip().upper()
+    reference_codes = {
+        str(item[key]).strip().upper()
+        for key in ('compareAtCurrency', 'oldPriceCurrency')
+        if item.get(key) and str(item[key]).strip()
+    }
+    if reference_codes and reference_codes != {currency}:
+        return 0.0
+    if math.isfinite(old) and math.isfinite(new) and old > new > 0:
         return (old - new) / old
     return 0.0
 
@@ -353,7 +368,7 @@ def _fetch_usable_products(market: str, read_limit: int) -> list[dict[str, Any]]
     safe_stream enforces the limit and propagates ResourceExhausted so the
     cache layer can serve stale data instead of returning an empty feed.
     """
-    from services.listing_snapshot import feed_window
+    from services.listing_snapshot import feed_window, memory_index, select_window
 
     # The snapshot window (or a short id-range sample). Never the 800-document
     # visible-catalog read: that stream was a few seconds, then preparing
@@ -385,9 +400,30 @@ def _fetch_usable_products(market: str, read_limit: int) -> list[dict[str, Any]]
             raw['id'] = doc.id
             raw_rows.append(raw)
 
+    # Validate raw currency before product normalization can default it.
+    if market == 'es':
+        def _market_price_candidate(raw: dict[str, Any]) -> bool:
+            return has_explicit_catalog_currency(raw, 'EUR') and item_available_for_country(
+                normalize_item_market_fields(dict(raw), fallback_country=market), market
+            )
+
+        raw_rows = [row for row in raw_rows if _market_price_candidate(row)]
+        # Refill a thin local window from memory only. Do not fetch search
+        # shards or normalize every product on the homepage request.
+        if len(raw_rows) < read_limit:
+            index = memory_index()
+            if index:
+                page_ids = {row.get('id') for row in raw_rows if row.get('id')}
+                extra = [
+                    row for row in index
+                    if row.get('id') and row['id'] not in page_ids
+                    and _market_price_candidate(row)
+                ]
+                if extra:
+                    raw_rows = select_window([*raw_rows, *extra])
+
     products: list[dict[str, Any]] = []
     for raw in raw_rows:
-
         # Use the same normalization + eligibility path as /products
         item = prepare_public_product(raw, market)
         if not is_usable_public_product(item, market):
@@ -402,7 +438,21 @@ def _fetch_usable_products(market: str, read_limit: int) -> list[dict[str, Any]]
         if item.get('active') is False or item.get('isActive') is False:
             continue
 
-        products.append(item)
+        if market == 'es':
+            if str(item.get('currency') or '').strip().upper() not in ('', 'EUR'):
+                continue
+            item['currency'] = 'EUR'
+        # Do not let an advertised percentage override its price evidence.
+        # Clear an unusable comparison price too, so clients cannot compute
+        # a crossed-out price and savings from incompatible currencies.
+        ratio = _real_discount_ratio(item)
+        item['discount'] = min(99, round(ratio * 100))
+        if ratio <= 0:
+            item['oldPrice'] = 0.0
+            for key in ('old_price', 'original_price', 'originalPrice',
+                        'compareAtPrice', 'oldPriceCents', 'originalPriceCents'):
+                item.pop(key, None)
+        products.append(sanitize_public_product(item))
 
     return _dedupe(products)
 
@@ -414,6 +464,7 @@ def build_discovery_feed(
     day_seed: str,
     variant: str = 'A',
     seen_ids: list[str] | None = None,
+    preview_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Build the living discovery feed.
@@ -428,7 +479,10 @@ def build_discovery_feed(
     # full products for the default Home request.
     read_limit = 80
 
-    all_products = _fetch_usable_products(market, read_limit)
+    all_products = _fetch_usable_products(market, read_limit) if preview_rows is None else [
+        sanitize_public_product(item) for raw in preview_rows
+        if is_usable_public_product(item := prepare_public_product(raw, market), market)
+    ]
 
     if not all_products:
         return {
@@ -511,8 +565,8 @@ def build_discovery_feed(
         'recentlyAdded': _take_from_pools([fresh, diverse, ranked], used, 12),
         'surpriseDeals': _take_from_pools([surprise_ranked, diverse, ranked], used, 12),
         # --- New discovery sections ---
-        'verifiedDeals': _take_from_pools([trust_ok, diverse, ranked], used, 8),
-        'bestDiscountToday': _take_from_pools([high_discount, diverse, ranked], used, 8),
+        'verifiedDeals': _take_pool(trust_ok, used, 8),
+        'bestDiscountToday': _take_pool(high_discount, used, 8),
         'freshArrivals': _take_from_pools([fresh, diverse, ranked], used, 8),
         'trendingNow': _take_from_pools([hot_or_trending, diverse, ranked], used, 8),
         'notSeenRecently': _take_from_pools([not_seen, diverse, ranked], used, 10),

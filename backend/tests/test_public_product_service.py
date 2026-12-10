@@ -107,3 +107,19 @@ def test_sync_image_filter_does_not_contact_hosts(monkeypatch):
         ["https://cdn.example/a.jpg", "not-a-url", "https://cdn.example/b.jpg"],
         max_images=3,
     ) == ["https://cdn.example/a.jpg", "https://cdn.example/b.jpg"]
+
+
+def test_stale_prodirect_price_cannot_be_served_from_a_previously_imported_row():
+    from datetime import datetime, timezone, timedelta
+    from services.public_product_service import public_product_exclusion_reason
+
+    item = {
+        "source": "impact_api", "campaignId": "27940", "status": "active",
+        "visibleToUsers": True, "countryCode": "es", "availableCountries": ["es"],
+        "currency": "EUR", "newPrice": 32, "image": "https://cdn.example/a.png",
+    }
+    assert public_product_exclusion_reason(item, "es") == "stale_prodirect_feed"
+    old = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
+    assert public_product_exclusion_reason(item | {"feedUpdatedAt": old}, "es") == "stale_prodirect_feed"
+    current = datetime.now(timezone.utc).isoformat()
+    assert public_product_exclusion_reason(item | {"feedUpdatedAt": current}, "es") is None

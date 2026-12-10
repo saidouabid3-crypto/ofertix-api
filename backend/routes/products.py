@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
+from collections import OrderedDict
 
 from fastapi import APIRouter, HTTPException, Query
 from google.api_core.exceptions import FailedPrecondition
@@ -20,12 +22,14 @@ from services.catalog_edge_cache import (
 from services.deal_verdict_service import analyze_deal_verdict
 from services.public_catalog_policy import evaluate_public_product, load_catalog_config
 from services.public_product_service import (
+    has_explicit_catalog_currency,
     is_usable_public_product,
     prepare_public_product,
     sanitize_public_product,
 )
 from services.smart_search_service import category_matches, rank_search_results
 from services.catalog_snapshot import interleave_by_store, visible_products
+from services import staging_public_offers
 
 
 class ProductSearchRequest(BaseModel):
@@ -40,6 +44,10 @@ class ProductSearchRequest(BaseModel):
     minDiscount: int | None = Field(default=None, ge=0, le=100)
     trustedOnly: bool = False
     sort: str = Field(default="smart", max_length=32)
+
+SEARCH_RELEVANCE_VERSION = 2
+SEARCH_NORMALIZATION_CACHE_VERSION = 2
+CATALOG_MARKET_CURRENCY_POLICY = "strict-es-v1"
 
 router = APIRouter()
 
@@ -133,18 +141,37 @@ def _load_catalog_rows(
     return _stream_products(read_limit)
 
 
+def _prepare_market_product(raw: dict, market: str) -> dict | None:
+    # Validate raw currency before normalization can supply a default. Use
+    # the same rule for search, listing and direct detail/deal-verdict URLs.
+    if market == "es" and not has_explicit_catalog_currency(raw, "EUR"):
+        return None
+    item = prepare_public_product(raw, market)
+    if not is_usable_public_product(item, market):
+        return None
+    if market == "es":
+        item["currency"] = "EUR"
+    return item
+
+
 async def _load_public_product(product_id: str, market: str) -> dict | None:
     """Load one product through the same public preparation as Product Details."""
-    _require_catalog()
     config = await asyncio.to_thread(load_catalog_config)
 
     def _prepare(raw: dict) -> dict | None:
-        item = prepare_public_product(raw, market)
-        if not is_usable_public_product(item, market):
+        item = _prepare_market_product(raw, market)
+        if item is None:
             return None
         if not evaluate_public_product(item, config).get("visible", False):
             return None
         return sanitize_public_product(item)
+
+    if db is None:
+        rows = await asyncio.to_thread(staging_public_offers.rows_for_market, market)
+        if rows is None:
+            _require_catalog()
+        raw = next((row for row in rows if row.get("id") == product_id), None)
+        return _prepare(raw) if raw is not None else None
 
     try:
         doc = await asyncio.to_thread(
@@ -176,8 +203,8 @@ def _build_products_response(
     seen: set[str] = set()
 
     for raw in raw_docs:
-        item = prepare_public_product(raw, market)
-        if not is_usable_public_product(item, market):
+        item = _prepare_market_product(raw, market)
+        if item is None:
             continue
         item_category = str(item.get("categoryGroup") or item.get("category") or "").lower()
         if category and category not in item_category and not category_matches(category, item_category):
@@ -235,6 +262,7 @@ async def get_products(
 
     key = catalog_cache.build_key(
         "products",
+        market_currency_policy=CATALOG_MARKET_CURRENCY_POLICY,
         country=market,
         page=page,
         limit=limit,
@@ -243,6 +271,14 @@ async def get_products(
     )
 
     async def _load() -> dict:
+        if db is None and staging_public_offers.enabled():
+            raw_docs = await asyncio.to_thread(staging_public_offers.rows_for_market, market)
+            if raw_docs is None:
+                _require_catalog()
+            config = await asyncio.to_thread(load_catalog_config)
+            return _build_products_response(
+                raw_docs, config, market, limit, page, wanted_category, wanted_store
+            )
         config, raw_docs = await asyncio.gather(
             asyncio.to_thread(load_catalog_config),
             asyncio.to_thread(
@@ -314,6 +350,73 @@ def _honest_deal_verdict(result: dict, item: dict) -> dict:
     return result
 
 
+# Query result caching cannot help the first search for a different term.
+# Reuse eligibility and normalization for the current snapshot and policy.
+_SEARCH_POOL_LOCK = threading.Lock()
+_SEARCH_POOLS: OrderedDict[tuple, list[dict]] = OrderedDict()
+_SEARCH_POOL_COUNT = 3
+
+
+def _prepare_search_candidates(raw_docs: list[dict], market: str, config: dict) -> list[dict]:
+    candidates: list[dict] = []
+    seen_fp: set[str] = set()
+    for raw in raw_docs:
+        item = _prepare_market_product(raw, market)
+        if item is None:
+            continue
+        fp = item.get("fingerprint") or f"{item.get('store')}|{item.get('name')}|{item.get('newPrice')}"
+        if fp in seen_fp:
+            continue
+        decision = evaluate_public_product(item, config)
+        if not decision["visible"]:
+            continue
+        seen_fp.add(fp)
+        item["publicRankScore"] = decision["rankScore"]
+        candidates.append(sanitize_public_product(item))
+    return candidates
+
+
+def _search_candidates(market: str, config: dict) -> list[dict]:
+    if db is None and staging_public_offers.enabled():
+        rows = staging_public_offers.rows_for_market(market)
+        if rows is None:
+            _require_catalog()
+        return _prepare_search_candidates(rows, market, config)
+
+    from services.listing_snapshot import (
+        fast_sample, persist_from_rows, schedule_rebuild, search_index, search_index_revision,
+    )
+
+    revision = search_index_revision()
+    policy = tuple(sorted((name, repr(value)) for name, value in config.items()))
+
+    # All callers run on a worker thread. Serialize only pool construction
+    # so simultaneous novel queries do not normalize the catalog repeatedly.
+    with _SEARCH_POOL_LOCK:
+        key = (revision, market, policy)
+        if revision is not None and revision == search_index_revision() and key in _SEARCH_POOLS:
+            _SEARCH_POOLS.move_to_end(key)
+            return _SEARCH_POOLS[key]
+        rows = search_index(db)
+        loaded_revision = search_index_revision()
+        if rows is None:
+            rows = fast_sample(db)
+            if rows is not None:
+                schedule_rebuild(db)
+            else:
+                rows = _stream_products(0)
+                persist_from_rows(db, rows)
+            # A bounded sample may be replaced during warmup; never cache it here.
+            loaded_revision = None
+        candidates = _prepare_search_candidates(rows, market, config)
+        if revision is not None and revision == loaded_revision == search_index_revision():
+            _SEARCH_POOLS[key] = candidates
+            _SEARCH_POOLS.move_to_end(key)
+            while len(_SEARCH_POOLS) > _SEARCH_POOL_COUNT:
+                _SEARCH_POOLS.popitem(last=False)
+        return candidates
+
+
 @router.post("/api/products/search")
 async def search_products(payload: ProductSearchRequest):
     market = normalize_market(payload.country)
@@ -327,12 +430,14 @@ async def search_products(payload: ProductSearchRequest):
 
     key = catalog_cache.build_key(
         "search",
+        relevance_version=SEARCH_RELEVANCE_VERSION,
+        normalization_version=SEARCH_NORMALIZATION_CACHE_VERSION,
         country=market,
         q=q.lower() or None,
         category=wanted_category or None,
         store=wanted_store or None,
-        min_price=round(payload.minPrice, 2) if payload.minPrice else None,
-        max_price=round(payload.maxPrice, 2) if payload.maxPrice else None,
+        min_price=payload.minPrice,
+        max_price=payload.maxPrice,
         min_discount=payload.minDiscount,
         trusted_only=payload.trustedOnly or None,
         sort=sort_mode if sort_mode != "smart" else None,
@@ -340,51 +445,12 @@ async def search_products(payload: ProductSearchRequest):
     )
 
     async def _load() -> dict:
-        # Rank the whole catalog from the in-memory index (or its shards).
-        # A scan window here used to stop on DHgate ids and miss REVEL.
-        from services.listing_snapshot import fast_sample, persist_from_rows, schedule_rebuild, search_index
-
-        def _rows() -> list[dict]:
-            index = search_index(db)
-            if index is not None:
-                return index
-            sample = fast_sample(db)
-            if sample is not None:
-                schedule_rebuild(db)
-                return sample
-            rows = _stream_products(0)
-            persist_from_rows(db, rows)
-            return rows
-
-        config, raw_docs = await asyncio.gather(
-            asyncio.to_thread(load_catalog_config),
-            asyncio.to_thread(_rows),
-        )
-
-        # Build public candidate pool (same eligibility as /products)
-        candidates: list[dict] = []
-        seen_fp: set[str] = set()
-
-        for raw in raw_docs:
-            item = prepare_public_product(raw, market)
-            if not is_usable_public_product(item, market):
-                continue
-            fp = (
-                item.get("fingerprint")
-                or f"{item.get('store')}|{item.get('name')}|{item.get('newPrice')}"
-            )
-            if fp in seen_fp:
-                continue
-            seen_fp.add(fp)
-
-            decision = evaluate_public_product(item, config)
-            if not decision["visible"]:
-                continue
-            item["publicRankScore"] = decision["rankScore"]
-            candidates.append(item)
-
-        # Smart search ranking engine
-        smart = rank_search_results(
+        config = await asyncio.to_thread(load_catalog_config)
+        candidates = await asyncio.to_thread(_search_candidates, market, config)
+        # Work on an isolated copy per hit inside the ranking function.
+        # Do not let a broad query block unrelated HTTP requests on the loop.
+        smart = await asyncio.to_thread(
+            rank_search_results,
             candidates,
             query=q,
             category=wanted_category,
@@ -401,6 +467,7 @@ async def search_products(payload: ProductSearchRequest):
             "country": market,
             "currency": SUPPORTED_MARKETS[market]["currency"],
             "count": len(smart["ranked_products"]),
+            "relevanceVersion": SEARCH_RELEVANCE_VERSION,
             "products": smart["ranked_products"],
             # New enrichment fields (non-breaking for old Flutter clients)
             "suggestions": smart["suggestions"],

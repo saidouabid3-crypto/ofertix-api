@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from importers.impact_prices import present_stored_catalog
@@ -52,6 +53,16 @@ def secure_image_fields(item: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def has_explicit_catalog_currency(raw: dict[str, Any], expected: str) -> bool:
+    """Check original price codes before normalization can default them."""
+    codes = {
+        str(raw[key]).strip().upper()
+        for key in ("currency", "currencyCode", "currency_code")
+        if raw.get(key) is not None and str(raw[key]).strip()
+    }
+    return codes == {expected}
+
+
 def prepare_public_product(raw: dict[str, Any], market: str) -> dict[str, Any]:
     """Normalize display fields without overwriting stored catalog decisions.
 
@@ -78,6 +89,18 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
         return "blocked_store"
     if item.get("isExpired") is True:
         return "expired"
+    if source == "impact_api" and str(item.get("campaignId") or "") == "27940":
+        # A partial ProDirect sweep never deletes unseen documents. Do not
+        # keep showing their old price indefinitely if the feed stops moving.
+        try:
+            stamp = datetime.fromisoformat(
+                str(item.get("feedUpdatedAt") or "").replace("Z", "+00:00")
+            )
+            now = datetime.now(timezone.utc)
+            if not now - timedelta(hours=72) <= stamp <= now + timedelta(minutes=5):
+                return "stale_prodirect_feed"
+        except (ValueError, TypeError):
+            return "stale_prodirect_feed"
 
     status = str(item.get("status") or "active").strip().lower()
     if status not in PUBLIC_PRODUCT_STATUSES:
