@@ -862,7 +862,7 @@ def test_es_search_does_not_mix_currency_or_include_unrelated_titles(monkeypatch
         product_routes.ProductSearchRequest(query='cafetera', country='es', sort='price_asc')
     ))
     assert data['currency'] == 'EUR'
-    assert data['relevanceVersion'] == 2
+    assert data['relevanceVersion'] == 3
     assert [p['id'] for p in data['products']] == ['eur']
     assert data['filters']['priceRange'] == {'min': 29.50, 'max': 29.50}
 
@@ -923,3 +923,22 @@ def test_search_sample_is_not_pinned_during_snapshot_warmup(monkeypatch):
 
     assert product_routes._search_candidates('es', {}) == [{'id': 'first'}]
     assert product_routes._search_candidates('es', {}) == [{'id': 'next'}]
+
+
+@pytest.mark.parametrize('digits', ['٤٥', '۴۵'])
+def test_localized_digits_match_the_exact_wattage(digits):
+    rows = [
+        _product(id='wrong-wattage', name='OPPO SUPERVOOC 65W Charger'),
+        _product(id='correct-wattage', name='OPPO SUPERVOOC 45W Charger'),
+    ]
+    result = rank_search_results(rows, query=f'OPPO SUPERVOOC {digits} W Charger')
+    assert [p['id'] for p in result['ranked_products']] == ['correct-wattage']
+
+
+def test_arabic_product_type_with_diacritics_matches_unvowelled_catalog():
+    rows = [
+        _product(id='unrelated', name='شاحن 45W'),
+        _product(id='headphones', name='سماعات بلوتوث'),
+    ]
+    result = rank_search_results(rows, query='سَمّاعات')
+    assert [p['id'] for p in result['ranked_products']] == ['headphones']

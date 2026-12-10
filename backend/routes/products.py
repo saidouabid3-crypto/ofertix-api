@@ -44,7 +44,7 @@ class ProductSearchRequest(BaseModel):
     trustedOnly: bool = False
     sort: str = Field(default="smart", max_length=32)
 
-SEARCH_RELEVANCE_VERSION = 2
+SEARCH_RELEVANCE_VERSION = 3
 CATALOG_MARKET_CURRENCY_POLICY = "strict-es-v1"
 
 router = APIRouter()

@@ -173,10 +173,14 @@ _SHOPPING_WORDS = frozenset({
 })
 
 
+_SEARCH_DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
+_ARABIC_VOWEL_MARK = re.compile(r'[\u0640\u064b-\u0652\u0670]')
+
+
 def normalize_query(q: str) -> str:
     """
     Lowercase → accent removal → strip punctuation → collapse whitespace.
-    Preserves Arabic/CJK characters intact.
+    Keeps Arabic/CJK letters and normalizes common Arabic keyboard variants.
     """
     if not q:
         return ''
@@ -186,8 +190,11 @@ def normalize_query(q: str) -> str:
         c for c in nfd
         if unicodedata.category(c) != 'Mn' or unicodedata.name(c, '').startswith('ARABIC')
     )
-    # Keep alphanumeric + Arabic/CJK, collapse the rest to space
-    cleaned = re.sub(r'[^\w\s]', ' ', no_accents, flags=re.UNICODE)
+    # Recompose Arabic letters such as أ before removing vowel marks, so
+    # stripping a mark cannot split a word or turn it into another letter.
+    canonical = unicodedata.normalize('NFC', no_accents).translate(_SEARCH_DIGITS)
+    canonical = _ARABIC_VOWEL_MARK.sub('', canonical)
+    cleaned = re.sub(r'[^\w\s]', ' ', canonical, flags=re.UNICODE)
     return re.sub(r'\s+', ' ', cleaned).strip()
 
 
