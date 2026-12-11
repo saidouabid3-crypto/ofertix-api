@@ -41,11 +41,33 @@ def is_obvious_test_reel(reel: dict[str, Any]) -> bool:
     return False
 
 
+def _legacy_moderator_approval(reel: dict[str, Any]) -> bool:
+    # Older admin approvals kept the visibility flag left by pending uploads.
+    # Restore only explicit old approvals, never explicit hides or deletions.
+    moderated_at = reel.get("adminModeratedAt")
+    return (
+        isinstance(moderated_at, str)
+        and bool(moderated_at.strip())
+        and not reel.get("publicationPolicy")
+        and not reel.get("hiddenReason")
+        and not reel.get("deleted_at")
+        and not reel.get("deletedAt")
+    )
+
+
+def invalidate_reel_feed() -> None:
+    from services.ttl_cache import public_cache
+
+    public_cache.invalidate("reels_approved:")
+
+
 def is_public_feed_reel(reel: dict[str, Any]) -> bool:
     status = str(reel.get("status") or "").strip().lower()
     if status != "approved":
         return False
-    if reel.get("visibleToUsers") is False:
+    if reel.get("deleted_at") or reel.get("deletedAt"):
+        return False
+    if reel.get("visibleToUsers") is False and not _legacy_moderator_approval(reel):
         return False
     if is_obvious_test_reel(reel):
         return False

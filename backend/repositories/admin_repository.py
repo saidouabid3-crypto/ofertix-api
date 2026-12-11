@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from core.firebase import db
 from repositories.marketplace_repository import is_public_marketplace_item
+from services.reel_visibility import invalidate_reel_feed, is_public_feed_reel
 from utils.country_intelligence import GLOBAL_CODES, enrich_country_fields, normalize_country
 
 
@@ -487,10 +488,19 @@ class AdminRepository:
     ) -> Dict[str, Any]:
         ref = db.collection('smart_reels').document(reel_id)
         doc = ref.get()
-        before_status = None
-        if doc.exists:
-            before_status = (doc.to_dict() or {}).get('status')
-        ref.update({'status': new_status, 'updatedAt': _now_iso(), 'adminModeratedAt': _now_iso()})
+        before = (doc.to_dict() or {}) if doc.exists else {}
+        before_status = before.get('status')
+        now = _now_iso()
+        visible = is_public_feed_reel({**before, 'status': new_status, 'visibleToUsers': True})
+        ref.update({
+            'status': new_status,
+            'visibleToUsers': visible,
+            'publicationPolicy': 'manual_moderation',
+            'updatedAt': now,
+            'updated_at': now,
+            'adminModeratedAt': now,
+        })
+        invalidate_reel_feed()
         self._write_admin_log(
             action=f'reel_{new_status}',
             target_type='reel',
@@ -501,7 +511,7 @@ class AdminRepository:
             after_status=new_status,
             reason=reason,
         )
-        return {'ok': True, 'id': reel_id, 'status': new_status}
+        return {'ok': True, 'id': reel_id, 'status': new_status, 'visibleToUsers': visible}
 
     def approve_reel(self, reel_id: str, admin_uid: str, admin_email: str, reason: Optional[str] = None) -> Dict[str, Any]:
         return self._moderate_reel(reel_id, 'approved', admin_uid, admin_email, reason)
