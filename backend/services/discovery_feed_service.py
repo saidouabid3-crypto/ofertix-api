@@ -13,6 +13,35 @@ from core.market_config import SUPPORTED_MARKETS, normalize_market
 from services.catalog_edge_cache import safe_stream
 from services.public_product_service import is_usable_public_product, prepare_public_product
 
+# Inspect the stored offer before normalization (which otherwise defaults to EUR).
+_OFFER_CURRENCY_FIELDS = (
+    "currency", "currencyCode", "currency_code", "catalogCurrency",
+    "catalog_currency", "normalizedCurrency", "priceCurrency",
+)
+_HOME_CURRENCY = {
+    'es': ('EUR', {'EUR', 'EURO', 'EUROS', '€'}),
+    'us': ('USD', {'USD', 'USDOLLAR', 'USDOLLARS', 'US$', '$', 'US'}),
+}
+
+
+def _has_consistent_offer_currency(row: dict[str, Any], market: str) -> bool:
+    if market not in _HOME_CURRENCY:
+        return True
+    allowed = _HOME_CURRENCY[market][1]
+    values = [
+        str(row.get(key) or "").strip().upper()
+        for key in _OFFER_CURRENCY_FIELDS
+        if str(row.get(key) or "").strip()
+    ]
+    merchant_currency = str(row.get("merchantDefaultCurrency") or "").strip().upper()
+    return (
+        bool(values)
+        and all(value in allowed for value in values)
+        # Conservatively omit suspect, possibly relabeled imports until corrected.
+        and (not merchant_currency or merchant_currency in allowed)
+    )
+
+
 _QUARANTINED = {'quarantined', 'blocked', 'rejected', 'hidden'}
 _URL_TRACKING_PARAMS = {
     'affid',
@@ -353,12 +382,26 @@ def _fetch_usable_products(market: str, read_limit: int) -> list[dict[str, Any]]
     safe_stream enforces the limit and propagates ResourceExhausted so the
     cache layer can serve stale data instead of returning an empty feed.
     """
-    from services.listing_snapshot import feed_window
+    from services.listing_snapshot import feed_window, memory_index, select_window
 
     # The snapshot window (or a short id-range sample). Never the 800-document
     # visible-catalog read: that stream was a few seconds, then preparing
     # every document kept the request open past 80s.
-    cached_rows = feed_window(db)
+    # When the catalog index is already warm, filter the market's currency before
+    # taking the small feed window. Do not fetch a full index on a Home request.
+    index = memory_index() if market in _HOME_CURRENCY else None
+    if index is not None:
+        from utils.market_filter import item_available_for_country, normalize_item_market_fields
+
+        cached_rows = select_window([
+            row for row in index
+            if _has_consistent_offer_currency(row, market)
+            and item_available_for_country(
+                normalize_item_market_fields(dict(row), fallback_country=market), market
+            )
+        ])
+    else:
+        cached_rows = feed_window(db)
     if cached_rows is not None:
         raw_rows = [dict(row) for row in cached_rows]
     else:
@@ -387,9 +430,14 @@ def _fetch_usable_products(market: str, read_limit: int) -> list[dict[str, Any]]
 
     products: list[dict[str, Any]] = []
     for raw in raw_rows:
+        if not _has_consistent_offer_currency(raw, market):
+            continue
 
-        # Use the same normalization + eligibility path as /products
+        # Use the same normalization + eligibility path as /products.
         item = prepare_public_product(raw, market)
+        if market in _HOME_CURRENCY:
+            item['currency'] = _HOME_CURRENCY[market][0]
+
         if not is_usable_public_product(item, market):
             continue
 

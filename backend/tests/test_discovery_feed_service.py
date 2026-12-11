@@ -54,6 +54,7 @@ def _product(
         'trustStatus': trust,
         'discount': discount,
         'newPrice': price,
+        'currency': 'USD' if (country == 'us' or country_code == 'us') else 'EUR',
         'image': image,
         'affiliateUrl': link or f'http://link.test/{id}',
         'images': images if images is not None else [image, image],  # 2 images by default
