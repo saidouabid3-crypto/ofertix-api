@@ -26,13 +26,20 @@ _IMG = re.compile(r"/(?:s/files/[0-9/]+/|cdn/shop/)[A-Za-z0-9/_.,%~-]+\.(?:png|j
 def _render(item: object, stamp: str) -> dict | None:
     if not isinstance(item, dict):
         return None
-    if item.get("merchant") not in _STORES or item.get("market") != "us" or item.get("currency") != "USD":
+    merchant = item.get("merchant")
+    if (
+        not isinstance(merchant, str) or merchant not in _STORES
+        or item.get("market") != "us" or item.get("currency") != "USD"
+    ):
         return None
     if item.get("inStock") is not True:
         return None
-    brand, host, category = _STORES[item["merchant"]]
+    brand, host, category = _STORES[merchant]
     variant = str(item.get("variant") or "")
-    title = str(item.get("name") or "").strip()[:150]
+    name = item.get("name")
+    if not isinstance(name, str):
+        return None
+    title = name.strip()[:150]
     barcode = str(item.get("gtin") or "").strip()
     if not title or not _ID.fullmatch(variant) or (barcode and canonical_gtin(barcode) != barcode):
         return None
@@ -52,7 +59,7 @@ def _render(item: object, stamp: str) -> dict | None:
     link = urlunsplit(("https", host, product.path, urlencode({"variant": variant}), ""))
     image = urlunsplit(("https", pic.netloc, pic.path, "", ""))
     return {
-        "id": f'impact_us_{item["merchant"]}_{variant}', "name": title, "fullTitle": title,
+        "id": f"impact_us_{merchant}_{variant}", "name": title, "fullTitle": title,
         **({"gtin": barcode} if barcode else {}),
         "store": brand, "brand": brand, "source": "impact",
         "category": category, "categoryGroup": category, "categoryConfidence": 0.9,

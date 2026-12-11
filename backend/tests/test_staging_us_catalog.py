@@ -12,9 +12,9 @@ from services import staging_us_catalog as us
 def offer():
     return {
         "merchant": "lumibricks", "market": "us", "currency": "USD", "inStock": True,
-        "variant": "44169431285996", "name": "Lumibricks Newsstand Building Blocks",
+        "variant": "44169431253228", "name": "Lumibricks Newsstand Building Blocks",
         "price": "34.99",
-        "url": "https://www.lumibricks.com/products/newsstand?variant=44169431285996",
+        "url": "https://www.lumibricks.com/products/newsstand?variant=44169431253228",
         "image": "https://cdn.shopify.com/s/files/1/0123/4567/files/sample.jpg",
     }
 
@@ -47,6 +47,18 @@ def test_staging_catalog_accepts_name_only_but_rejects_bad_rows(monkeypatch):
     setup(monkeypatch, [offer()])
     monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "ofertix-api.onrender.com")
     assert us.staging_rows() == []
+
+
+def test_malformed_record_does_not_drop_the_whole_us_catalog(monkeypatch):
+    setup(monkeypatch, [
+        offer() | {"merchant": {"brand": "lumibricks"}},
+        offer() | {"name": ["Unexpected title"]},
+        offer(),
+    ])
+    rows = us.staging_rows()
+    assert [row["id"] for row in rows] == ["impact_us_lumibricks_44169431253228"]
+    assert rows[0]["name"] == offer()["name"]
+    assert rows[0]["productUrl"] == offer()["url"]
 
 
 def test_home_search_and_detail_isolate_us_from_spain(monkeypatch):
