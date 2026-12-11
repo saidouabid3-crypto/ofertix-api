@@ -47,8 +47,9 @@ def test_affiliate_tag_is_added_for_amazon(monkeypatch):
 
 
 def test_price_html_extracts_meta_amount():
-    html = '<meta property="product:price:amount" content="19.95" />'
-    assert extract_price(html) == 19.95
+    html = ('<meta property="product:price:amount" content="19.95" />'
+            '<meta property="product:price:currency" content="EUR" />')
+    assert extract_price(html, expected_currency="EUR") == 19.95
 
 
 def test_cashback_and_mystery_box_stay_off(client):

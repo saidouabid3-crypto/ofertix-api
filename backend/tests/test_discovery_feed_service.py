@@ -54,6 +54,7 @@ def _product(
         'trustStatus': trust,
         'discount': discount,
         'newPrice': price,
+        'currency': 'USD' if (country == 'us' or country_code == 'us') else 'EUR',
         'image': image,
         'affiliateUrl': link or f'http://link.test/{id}',
         'images': images if images is not None else [image, image],  # 2 images by default
@@ -289,6 +290,7 @@ class TestGlobalProductEligibility:
             'availableCountries': ['es', 'fr', 'de'],
             'isExplicitlyGlobal': True,
             'newPrice': 15.0,
+            'currency': 'EUR',
             'discount': 83,
             'image': 'http://img.test/global.jpg',
             'affiliateUrl': 'https://aff.link/gp1',
@@ -532,6 +534,8 @@ class TestBuildDiscoveryFeed:
             'trendingNow', 'notSeenRecently', 'forYouToday',
         }
         assert required.issubset(set(sections.keys()))
+        assert sections['verifiedDeals'] == []
+        assert sections['bestDiscountToday'] == []
 
     def test_home_sections_do_not_duplicate_product_ids(self, mock_firestore):
         feed = build_discovery_feed(country='es', limit=30, day_seed=SEED, variant='A')

@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from core.firebase import db
 from repositories.marketplace_repository import is_public_marketplace_item
+from services.reel_visibility import invalidate_reel_feed
 from utils.country_intelligence import GLOBAL_CODES, enrich_country_fields, normalize_country
 
 
@@ -490,7 +491,16 @@ class AdminRepository:
         before_status = None
         if doc.exists:
             before_status = (doc.to_dict() or {}).get('status')
-        ref.update({'status': new_status, 'updatedAt': _now_iso(), 'adminModeratedAt': _now_iso()})
+        now = _now_iso()
+        ref.update({
+            'status': new_status,
+            'visibleToUsers': new_status == 'approved',
+            'publicationPolicy': 'manual_moderation',
+            'updatedAt': now,
+            'updated_at': now,
+            'adminModeratedAt': now,
+        })
+        invalidate_reel_feed()
         self._write_admin_log(
             action=f'reel_{new_status}',
             target_type='reel',

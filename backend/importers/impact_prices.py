@@ -184,6 +184,85 @@ def _was_converted(raw_price: float, corrected: float) -> bool:
     return raw_price > 0 and corrected > 0 and raw_price >= corrected * 50
 
 
+# This live campaign reported EUR 29.99 for merchant variant 54873175556437
+# although the merchant's exact US offer is USD 29.99. Quarantine prices
+# until the partner feed's currency and market provenance are reconciled.
+_UNVERIFIED_PRICE_CAMPAIGNS = {"18359"}
+# US-labeled Lumibricks feed links Canada and Europe variants. A currency
+# match alone does not establish that the specific variant ships to the US.
+_UNVERIFIED_VARIANT_CAMPAIGNS = {"17189"}
+# Product page defaults to the whole FLEXTAIL kit at USD 118.99 while
+# the feed's USD 29.99 row names the whole kit and links to no exact variant.
+# Hold this ID until the merchant feed identifies the package it prices.
+_UNVERIFIED_PRICE_PRODUCTS = {"impact_47696_10025764192503"}
+IMPACT_OFFER_CURRENCY_FIELDS = (
+    "currency", "currencyCode", "currency_code", "catalogCurrency",
+    "catalog_currency", "normalizedCurrency", "priceCurrency",
+)
+_IMPACT_MARKET_CURRENCIES = {"es": "EUR", "us": "USD"}
+
+
+def impact_campaign_price_quarantined(campaign_id: Any, product_id: Any = "") -> bool:
+    """Gate the price for a conflicting campaign or a specific ambiguous item."""
+    campaign = str(campaign_id or "").strip()
+    identity = str(product_id or "").strip()
+    return (
+        identity in _UNVERIFIED_PRICE_PRODUCTS
+        or _matches_campaign_hold(campaign, identity, _UNVERIFIED_PRICE_CAMPAIGNS)
+        or _matches_campaign_hold(campaign, identity, _UNVERIFIED_VARIANT_CAMPAIGNS)
+    )
+
+
+def _matches_campaign_hold(campaign: str, identity: str, blocked: set[str]) -> bool:
+    return campaign in blocked or any(identity.startswith(f"impact_{key}_") for key in blocked)
+
+
+def impact_offer_currency(item: dict[str, Any]) -> str | None:
+    """Return one explicitly declared, consistent currency, never a fallback market label."""
+    values = {
+        str(item[key]).strip().upper()
+        for key in IMPACT_OFFER_CURRENCY_FIELDS
+        if item.get(key) is not None and str(item[key]).strip()
+    }
+    if len(values) != 1:
+        return None
+    code = next(iter(values))
+    if not re.fullmatch(r"[A-Z]{3}", code):
+        return None
+    merchant = str(item.get("merchantDefaultCurrency") or "").strip().upper()
+    return code if not merchant or merchant == code else None
+
+
+def unavailable_stock(value: Any) -> bool:
+    """Only treat explicitly unavailable offer states as unavailable."""
+    if value is False:
+        return True
+    raw = str(value if value is not None else "").strip().lower()
+    raw = re.sub(r"^https?://(?:www\.)?schema\.org/", "", raw)
+    return re.sub(r"[^a-z0-9]", "", raw) in {
+        "outofstock", "oos", "unavailable", "soldout", "notinstock",
+        "discontinued", "false", "n", "no", "0",
+    }
+
+
+def impact_offer_exclusion_reason(item: dict[str, Any], market: str) -> str | None:
+    if str(item.get("source") or "").strip().lower() not in {"impact_api", "impact"}:
+        return None
+    identity = str(item.get("id") or "").strip()
+    campaign = str(item.get("campaignId") or "").strip()
+    if identity in _UNVERIFIED_PRICE_PRODUCTS or _matches_campaign_hold(
+        campaign, identity, _UNVERIFIED_VARIANT_CAMPAIGNS
+    ):
+        return "merchant_variant_unverified"
+    if _matches_campaign_hold(campaign, identity, _UNVERIFIED_PRICE_CAMPAIGNS):
+        return "merchant_currency_unverified"
+    code = impact_offer_currency(item)
+    if code is None:
+        return "missing_or_conflicting_offer_currency"
+    expected = _IMPACT_MARKET_CURRENCIES.get(str(market).strip().lower())
+    return "offer_currency_market_mismatch" if expected and code != expected else None
+
+
 def present_stored_catalog(raw: dict[str, Any]) -> dict[str, Any]:
     """Major-unit prices and decoded text for one stored or imported row.
 

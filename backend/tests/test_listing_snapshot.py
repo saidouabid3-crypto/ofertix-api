@@ -515,7 +515,7 @@ def test_snapshot_read_is_under_three_seconds_and_the_scan_is_not():
     assert db.queries == 10
     assert db.reads == 3000
     window = listing.select_window(scanned)
-    db.saved[(listing.COLLECTION, listing.PAGE_DOC)] = {"items": window, "builtAt": listing._now(), "version": 1}
+    db.saved[(listing.COLLECTION, listing.PAGE_DOC)] = {"items": window, "builtAt": listing._now(), "version": listing.PRODUCT_SNAPSHOT_VERSION}
     listing._memory.clear()
     db.latency = 0.02
     db.gets = 0
@@ -621,10 +621,12 @@ def test_home_feed_missing_snapshot_does_not_read_800(monkeypatch):
     assert elapsed < 3
 
 
-def test_product_detail_uses_the_index_instead_of_a_scan(monkeypatch):
+@pytest.mark.parametrize("fails", [False, True])
+def test_product_detail_never_reopens_a_stale_snapshot(monkeypatch, fails):
+    from fastapi import HTTPException
     from routes import products as product_routes
 
-    class _Broken:
+    class _Catalog:
         def collection(self, _name):
             return self
 
@@ -632,18 +634,20 @@ def test_product_detail_uses_the_index_instead_of_a_scan(monkeypatch):
             return self
 
         def get(self):
-            raise RuntimeError("firestore get failed")
+            if fails:
+                raise RuntimeError("firestore get failed")
+            return type("Missing", (), {"exists": False})()
 
     listing.prime_index([
         _product("REVEL", "SEAT Ibiza 3", "automotive") | {"id": "revel-3"},
     ])
-    monkeypatch.setattr(product_routes, "db", _Broken())
-    monkeypatch.setattr(product_routes, "_stream_products", lambda _n: (_ for _ in ()).throw(AssertionError("scan")))
-    found = product_routes._cached_product("revel-3")
-    assert found is not None and found["store"] == "REVEL"
-    item = asyncio.run(product_routes._load_public_product("revel-3", "es"))
-    assert item is not None
-    assert item["category"] == "automotive"
+    monkeypatch.setattr(product_routes, "db", _Catalog())
+    if fails:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(product_routes._load_public_product("revel-3", "es"))
+        assert error.value.status_code == 503
+    else:
+        assert asyncio.run(product_routes._load_public_product("revel-3", "es")) is None
 
 
 def test_reel_social_reads_follow_the_page_not_the_candidate_list():
@@ -700,3 +704,37 @@ def test_reel_social_reads_follow_the_page_not_the_candidate_list():
     assert len(items) == 5
     assert len(social) <= 5 * 3
     assert len(social) < 40
+
+
+def test_search_rejects_mixed_rebuild_and_recovers_after_publish(monkeypatch):
+    db = DB()
+    monkeypatch.setattr(listing, "pack_shards", lambda rows: [[row] for row in rows])
+    rows = [{"id": "es-item", "currency": "EUR"}, {"id": "us-item", "currency": "USD"}]
+    listing._store_snapshot(db, rows, rows, source_reads=2)
+    manifest_key = (listing.COLLECTION, listing.SEARCH_META)
+    old_manifest = dict(db.saved[manifest_key])
+    replacement = [{"id": "es-new", "currency": "EUR"}, rows[1]]
+    listing._store_snapshot(db, replacement, replacement, source_reads=2)
+    latest_manifest = db.saved[manifest_key]
+    assert latest_manifest["builtAt"] != old_manifest["builtAt"]
+    db.saved[manifest_key] = old_manifest
+    listing._memory.clear()
+    assert listing.search_index(db) is None
+    assert listing.memory_index() is None
+
+    db.saved[manifest_key] = latest_manifest
+    assert listing.search_index(db) == replacement
+
+
+def test_search_rejects_truncated_shard_and_accepts_published_empty_index():
+    db = DB()
+    rows = [{"id": "a"}, {"id": "b"}]
+    listing._store_snapshot(db, rows, rows, source_reads=2)
+    shard = db.saved[(listing.COLLECTION, listing.SEARCH_SHARD.format(index=0))]
+    shard["items"] = [{"id": "a"}]
+    listing._memory.clear()
+    assert listing.search_index(db) is None
+    assert listing.memory_index() is None
+
+    listing._store_snapshot(db, [], [], source_reads=0)
+    assert listing.search_index(db) == []
