@@ -214,3 +214,36 @@ def test_bound_variant_accepts_digits():
 def test_bound_variant_fallback_on_empty():
     v = _bound_variant('', country='es', day='2026-06-12')
     assert v in 'ABCD', 'Empty variant must fall back to A/B/C/D'
+
+
+@pytest.mark.parametrize('market,expected,foreign', [('es', 'EUR', 'USD'), ('us', 'USD', 'EUR')])
+@pytest.mark.parametrize('warm', [False, True])
+def test_home_filters_raw_currency_before_ranking(monkeypatch, warm, market, expected, foreign):
+    from services import listing_snapshot
+
+    def row(pid, **fields):
+        return {
+            **_product(pid, store='Store ' + pid),
+            'name': 'Product ' + pid,
+            'image': f'https://example.com/{pid}.jpg',
+            'countryCode': market,
+            **fields,
+        }
+
+    rows = [
+        row('local', currency=expected),
+        row('local-alias', currencyCode='euro' if market == 'es' else 'US$'),
+        row('foreign', currency=foreign),
+        row('gbp', currency='GBP'),
+        row('missing'),
+        row('conflict', currency=expected, priceCurrency=foreign),
+        row('suspect-import', currency=expected, merchantDefaultCurrency=foreign),
+        row('other-market', countryCode='us' if market == 'es' else 'es', currency=expected),
+    ]
+    monkeypatch.setattr(listing_snapshot, 'feed_window', lambda _: rows)
+    monkeypatch.setattr(listing_snapshot, 'memory_index', lambda: rows if warm else None)
+    feed = build_discovery_feed(country=market, limit=40, day_seed='2026-12-11')
+    assert feed['count'] == 2
+    assert {p['id'] for p in feed['products']} == {'local', 'local-alias'}
+    assert all(p['currency'] == expected for p in feed['products'])
+    assert {p['id'] for items in feed['sections'].values() for p in items} == {'local', 'local-alias'}

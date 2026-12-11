@@ -11,7 +11,6 @@ import httpx
 from core.firebase import db
 from core.image_validator import filter_valid_images
 from services.price_history_collector_service import price_history_collector_service
-from services.push_notification_service import push_notification_service
 from utils.product_standard import normalize_product
 
 logger = logging.getLogger("ofertix.sync")
@@ -28,20 +27,7 @@ def _env_number(name: str, default: float, *, as_int: bool = False) -> float:
     return int(value) if as_int else value
 
 
-SIGNIFICANT_DROP_PCT = _env_number("PRICE_DROP_ALERT_PCT", 8)
 BATCH_LIMIT = int(_env_number("SYNC_PRODUCT_BATCH_LIMIT", 250, as_int=True))
-
-
-def _parse_price(value: Any) -> float:
-    try:
-        if value is None:
-            return 0.0
-        if isinstance(value, (int, float)):
-            return float(value)
-        raw = str(value).replace("€", "").replace("$", "").replace(",", ".").strip()
-        return float(raw)
-    except Exception:
-        return 0.0
 
 
 async def _verify_product_url(url: str) -> bool:
@@ -65,7 +51,6 @@ async def _sync_single_product(doc_id: str, data: dict[str, Any]) -> dict[str, A
         or ""
     ).strip()
 
-    previous_price = _parse_price(data.get("newPrice") or data.get("price"))
     alive = await _verify_product_url(product_url) if product_url else True
 
     update: dict[str, Any] = {
@@ -93,28 +78,13 @@ async def _sync_single_product(doc_id: str, data: dict[str, Any]) -> dict[str, A
         update["mainImage"] = images[0]
         update["image"] = images[0]
 
-    live_price = _parse_price(data.get("livePrice") or data.get("scrapedPrice"))
-    if live_price > 0:
-        update["newPrice"] = live_price
-        if previous_price > 0 and live_price < previous_price:
-            drop_pct = ((previous_price - live_price) / previous_price) * 100.0
-            update["previousPrice"] = previous_price
-            update["priceDropPercent"] = round(drop_pct, 2)
-            if drop_pct >= SIGNIFICANT_DROP_PCT:
-                await push_notification_service.notify_price_drop(
-                    product_id=doc_id,
-                    product_name=str(data.get("name") or data.get("title") or "Product"),
-                    old_price=previous_price,
-                    new_price=live_price,
-                    currency=str(data.get("currency") or "EUR"),
-                )
-
+    # Refresh/import own price writes. Unscoped legacy livePrice/scrapedPrice
+    # must neither override the offer nor trigger a second price-drop notification.
     normalized = normalize_product({**data, **update}, fallback_country=str(data.get("countryCode") or "es"))
     update.update(
         {
             "category": normalized.get("category"),
             "categoryGroup": normalized.get("categoryGroup"),
-            "newPrice": normalized.get("newPrice", previous_price),
             "images": normalized.get("images", images),
             "mainImage": normalized.get("mainImage"),
             "image": normalized.get("image"),

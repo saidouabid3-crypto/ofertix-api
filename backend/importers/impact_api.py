@@ -28,9 +28,11 @@ import httpx
 
 from core.market_config import SUPPORTED_MARKETS
 from importers.impact_prices import (
+    unavailable_stock,
     PRICE_SCALE_MAJOR,
     decode_catalog_text,
     impact_amount,
+    impact_campaign_price_quarantined,
     price_discount,
 )
 from services.offer_comparison import canonical_gtin
@@ -573,11 +575,6 @@ def _decision(
     )
 
 
-def _out_of_stock(value: Any) -> bool:
-    raw = re.sub(r"[^a-z]", "", str(value or "").lower())
-    return raw in {"outofstock", "oos", "unavailable", "soldout"}
-
-
 def _description(item: dict[str, Any], title: str) -> str:
     text = decode_catalog_text(item.get("Description"))
     if text:
@@ -677,12 +674,29 @@ def map_impact_item(
     feed_updated_at: str = "",
     catalog_currency: str = "",
 ) -> tuple[str, dict[str, Any]] | None:
-    if _out_of_stock(item.get("StockAvailability")):
+    if unavailable_stock(item.get("StockAvailability")):
         return None
 
     campaign_id = clean_text(item.get("CampaignId"))
     catalog_item_id = clean_text(item.get("CatalogItemId"))
     if not campaign_id or not catalog_item_id:
+        return None
+    if impact_campaign_price_quarantined(campaign_id, impact_doc_id(campaign_id, catalog_item_id)):
+        return None
+    supplied_currencies = {
+        clean_text(item.get(key)).upper() for key in ("CurrencyCode", "Currency")
+        if clean_text(item.get(key))
+    }
+    if len(supplied_currencies) > 1 or any(
+        not _CURRENCY_CODE.fullmatch(code) for code in supplied_currencies
+    ):
+        return None
+    item_currency = next(iter(supplied_currencies), "")
+    feed_currency = resolve_currency(catalog_currency)
+    currency = item_currency or feed_currency
+    # Prefer a product's explicit listed currency. Bad or missing source
+    # currency is an unusable price, not a license to invent EUR.
+    if not currency or (item_currency and feed_currency and item_currency != feed_currency):
         return None
     prodirect = _prodirect_feed(campaign_id, clean_text(catalog_id), market.country_code)
     if campaign_id == PRODIRECT_ES_CAMPAIGN and not prodirect:
@@ -793,15 +807,11 @@ def map_impact_item(
         if valid_until:
             draft["promoValidUntil"] = valid_until
 
-    currency = resolve_currency(
-        item.get("CurrencyCode"),
-        item.get("Currency"),
-        catalog_currency,
-    )
-    if currency:
-        draft["currency"] = currency
-        draft["catalogCurrency"] = clean_text(catalog_currency).upper()
-        draft["currencyCode"] = currency
+    draft["currency"] = currency
+    draft["currencyCode"] = currency
+    if feed_currency:
+        draft["catalogCurrency"] = feed_currency
+    draft["priceCurrencySource"] = "impact_item" if item_currency else "impact_catalog"
 
     product = _normalize_offline(draft)
     product["images"] = images
@@ -1081,38 +1091,44 @@ def _areas_are_target_only(parsed: _RegionParse, target: str) -> bool:
     )
 
 
+def _market_for_catalog(catalog: dict[str, Any], market: MarketDecision) -> MarketDecision | None:
+    """A feed can narrow campaign shipping scope, but never expand it."""
+    parsed = _service_areas(catalog)
+    if parsed is None:
+        return market
+    campaign_codes = _supported([*market.ships_to, *market.available_countries, market.country_code])
+    allowed = set(campaign_codes) if parsed.worldwide else set(parsed.codes)
+    if parsed.eu_wide:
+        allowed.update(_EU_SHIP)
+    destinations = [code for code in campaign_codes if code in allowed]
+    if not destinations:
+        return None
+    single = len(destinations) == 1
+    return _decision(
+        destinations[0] if single else "global",
+        destinations,
+        explicitly_global=not single,
+        allowlisted=market.allowlisted,
+    )
+
+
 def choose_catalogs(
     catalogs: list[dict[str, Any]],
     market: MarketDecision,
     settings: ImpactSettings,
 ) -> list[dict[str, Any]]:
-    """Catalogs whose service area is the target market.
+    """Only choose feeds whose campaign AND feed allow the target market.
 
-    Currency is not a reason to skip a catalog. A USD catalog is imported
-    with currency USD. REVEL publishes a Spain feed and an Italy feed that
-    share CatalogItemIds. The Italy feed must not be fetched, or its page
-    overwrites the Spain documents. A Spain-only feed also suppresses
-    other-country feeds from the same campaign. An empty ServiceAreas list
-    is kept only when the campaign itself ships to the target country.
+    An empty ServiceAreas list inherits the campaign region. Prefer the
+    target-only feed over wider feeds that may share the same catalog IDs.
+    Currency is preserved; it never broadens shipping coverage.
     """
     target = settings.target_country
-    eligible = list(catalogs)
-    has_target_feed = any(
-        (parsed := _service_areas(catalog)) is not None and _areas_are_target_only(parsed, target)
-        for catalog in eligible
-    )
-    ships = _campaign_ships_to_target(market, target)
-    chosen: list[dict[str, Any]] = []
-    for catalog in eligible:
-        parsed = _service_areas(catalog)
-        if parsed is None:
-            if ships:
-                chosen.append(catalog)
-            continue
-        if has_target_feed and not _areas_include_target(parsed, target):
-            continue
-        if _areas_include_target(parsed, target):
-            chosen.append(catalog)
+    chosen = [
+        catalog for catalog in catalogs
+        if (scope := _market_for_catalog(catalog, market)) is not None
+        and _campaign_ships_to_target(scope, target)
+    ]
     chosen.sort(key=lambda catalog: _catalog_rank(catalog, target))
     return chosen
 
@@ -1442,6 +1458,10 @@ def run_impact_import(
                 for campaign in campaigns:
                     if not contract_is_active(campaign):
                         continue
+                    if impact_campaign_price_quarantined(clean_text(campaign.get("CampaignId"))):
+                        # A paused feed is not an authoritative absence: skip
+                        # before creating any expiry index or review state.
+                        continue
                     market = classify_campaign(campaign, settings)
                     if market is not None and clean_text(campaign.get("CampaignId")):
                         kept.append((campaign, market))
@@ -1483,9 +1503,14 @@ def run_impact_import(
                         continue
                     planned.append((campaign, _decision("es", ["es"], explicitly_global=False, allowlisted=True), catalog))
                 else:
-                    planned.append((campaign, market, catalog))
+                    scope = _market_for_catalog(catalog, market)
+                    if scope is not None:
+                        planned.append((campaign, scope, catalog))
 
-        incomplete: set[str] = {cid for cid in opened if cid == PRODIRECT_ES_CAMPAIGN}
+        # A campaign with no eligible feed wasn't scanned. Do not treat it
+        # as authoritative absence or advance the missing-offer counter.
+        planned_campaigns = {clean_text(campaign.get("CampaignId")) for campaign, _, _ in planned}
+        incomplete = (set(opened) - planned_campaigns) | ({PRODIRECT_ES_CAMPAIGN} & set(opened))
         prodirect_seen = 0
         for campaign, market, catalog in order_catalog_work(planned, settings):
             campaign_id = clean_text(campaign.get("CampaignId"))

@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from services.product_trust_service import impact_reference_confidence, is_impact_catalog_reference
+
 
 _BLOCKED_STATUSES = {
     "blocked",
@@ -185,6 +187,10 @@ def analyze_deal_verdict(
     price_source = _text(product.get("priceSource") or product.get("source"))
     price_note = _text(product.get("priceNote"))
     final_price_in_store = _bool(product.get("finalPriceInStore"), True)
+    if is_impact_catalog_reference(product):
+        price_confidence = impact_reference_confidence(price_confidence) if new_price > 0 else "missing"
+        price_accuracy = "estimated"
+        final_price_in_store = True
     has_valid_link = _valid_link(product) and not (
         flags & {"missing_link", "invalid_link"}
     )

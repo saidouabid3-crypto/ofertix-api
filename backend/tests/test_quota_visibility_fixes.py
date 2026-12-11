@@ -161,7 +161,9 @@ def _two_campaigns(dh_items, revel_items):
 
 def _items(prefix, n, campaign):
     return [
-        _item(i, CatalogItemId=f"{prefix}-{i}", CampaignId=campaign, ImageUrl=f"http://img.example/{prefix}-{i}.jpg")
+        _item(i, CatalogItemId=f"{prefix}-{i}", CampaignId=campaign,
+              Currency="USD" if campaign == "12108" else "EUR",
+              ImageUrl=f"http://img.example/{prefix}-{i}.jpg")
         for i in range(n)
     ]
 

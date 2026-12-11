@@ -17,6 +17,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from core.firebase import db
+from services.device_push_service import DEVICE_BINDINGS, delete_owned_binding
 
 logger = logging.getLogger("ofertix.account")
 
@@ -723,6 +724,17 @@ def delete_account(uid: str) -> dict[str, Any]:
             harvest=collection in _HARVEST_COLLECTIONS,
             stats=stats,
         )
+
+    try:
+        # Recheck the device's current owner transactionally before deleting it.
+        while True:
+            devices = _matching_docs(database, DEVICE_BINDINGS, "userId", "==", uid, PAGE_SIZE)
+            for device in devices:
+                stats["deleted"] += int(delete_owned_binding(database, device.id, uid))
+            if len(devices) < PAGE_SIZE:
+                break
+    except Exception as exc:
+        errors.append(_error(DEVICE_BINDINGS, "userId", exc))
 
     _purge_with_children(
         database,

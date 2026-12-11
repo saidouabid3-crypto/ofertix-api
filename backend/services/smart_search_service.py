@@ -173,10 +173,14 @@ _SHOPPING_WORDS = frozenset({
 })
 
 
+_SEARCH_DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
+_ARABIC_VOWEL_MARK = re.compile(r'[\u0640\u064b-\u0652\u0670]')
+
+
 def normalize_query(q: str) -> str:
     """
     Lowercase → accent removal → strip punctuation → collapse whitespace.
-    Preserves Arabic/CJK characters intact.
+    Keeps Arabic/CJK letters and normalizes common Arabic keyboard variants.
     """
     if not q:
         return ''
@@ -186,8 +190,11 @@ def normalize_query(q: str) -> str:
         c for c in nfd
         if unicodedata.category(c) != 'Mn' or unicodedata.name(c, '').startswith('ARABIC')
     )
-    # Keep alphanumeric + Arabic/CJK, collapse the rest to space
-    cleaned = re.sub(r'[^\w\s]', ' ', no_accents, flags=re.UNICODE)
+    # Recompose Arabic letters such as أ before removing vowel marks, so
+    # stripping a mark cannot split a word or turn it into another letter.
+    canonical = unicodedata.normalize('NFC', no_accents).translate(_SEARCH_DIGITS)
+    canonical = _ARABIC_VOWEL_MARK.sub('', canonical)
+    cleaned = re.sub(r'[^\w\s]', ' ', canonical, flags=re.UNICODE)
     return re.sub(r'\s+', ' ', cleaned).strip()
 
 
@@ -377,6 +384,101 @@ _TITLE_FIELDS = ('name', 'title', 'fullTitle', 'productName')
 
 def _normalized_fields(item: dict[str, Any], fields: tuple[str, ...]) -> str:
     return normalize_query(' '.join(str(item.get(field) or '') for field in fields))
+
+
+# Product-type aliases are deliberately narrower than merchandising categories.
+# "auriculares" should not match all electronics, nor "cafetera" all coffee items.
+_PRODUCT_TYPES = (
+    frozenset({'cafetera', 'cafeteras', 'coffee maker', 'coffee machine', 'espresso machine',
+               'machine a cafe', 'cafetiere', 'الة قهوة', 'ماكينة قهوة'}),
+    frozenset({'auricular', 'auriculares', 'headphone', 'headphones', 'earbud', 'earbuds',
+               'ecouteur', 'ecouteurs', 'casque audio', 'سماعات'}),
+)
+# Only explicitly broad requests may use a broad inferred category as evidence.
+_BROAD_TERMS = frozenset({
+    'casa', 'hogar', 'home', 'maison', 'منزل', 'electronica', 'electronics',
+    'electronique', 'الكترونيات', 'deporte', 'deportes', 'sports', 'رياضة',
+    'ropa', 'fashion', 'moda', 'clothing', 'ملابس', 'belleza', 'beauty', 'جمال',
+    'juguetes', 'toys', 'jouets', 'vehiculo', 'vehiculos', 'coche', 'coches', 'voiture',
+    'calzado', 'zapatos', 'zapatillas', 'shoes', 'sneakers', 'chaussures',
+    'telefono', 'movil', 'smartphone', 'phone', 'telephone', 'هاتف',
+    'ordenador', 'computadora', 'computer', 'portatil', 'laptop', 'ordinateur',
+})
+_SEARCH_MODIFIERS = frozenset({
+    'barato', 'barata', 'baratos', 'baratas', 'cheap', 'oferta', 'ofertas', 'deal',
+    'descuento', 'discount', 'mejor', 'best', 'top', 'cher', 'chere', 'promo',
+})
+_ACCESSORY = re.compile(
+    r'^(?:(?:set|pack|kit)(?: de| of)? )?(?:funda|carcasa|protector|cargador|repuesto|'
+    r'case|cover|charger|replacement|coque|chargeur|etui)\b'
+)
+_ACCESSORY_QUERY = frozenset({
+    'funda', 'carcasa', 'protector', 'cargador', 'repuesto', 'case', 'cover',
+    'charger', 'replacement', 'coque', 'chargeur', 'etui', 'cable', 'accesorio',
+})
+
+
+_UNIT_PAIR = re.compile(r'\b(\d{1,4})\s+(gb|tb|w)\b')
+
+def _compact_units(text: str) -> str:
+    return _UNIT_PAIR.sub(r'\1\2', text)
+
+def _query_constraints(query: str) -> tuple[frozenset[str], tuple[frozenset[str], ...]]:
+    words = _compact_units(normalize_query(query)).split()
+    if not any(w not in _STOP_WORDS and w not in _SEARCH_MODIFIERS for w in words):
+        return frozenset(), ()
+    canonical = f" {' '.join(words)} "
+    types = tuple(group for group in _PRODUCT_TYPES if any(f' {term} ' in canonical for term in group))
+    for group in types:
+        for term in sorted(group, key=len, reverse=True):
+            canonical = canonical.replace(f' {term} ', ' ')
+    # Keep model/storage/condition tokens, including one-digit model numbers.
+    return frozenset(
+        word for word in canonical.split()
+        if word not in _STOP_WORDS and word not in _SEARCH_MODIFIERS
+    ), types
+
+
+def _matches_catalog_query(
+    item: dict[str, Any],
+    required: frozenset[str],
+    product_types: tuple[frozenset[str], ...],
+) -> bool:
+    # Title/brand/model are identity evidence. Merchant, full description and
+    # generic ranking/fuzzy signals can affect rank, never eligibility.
+    title = _normalized_fields(item, _TITLE_FIELDS)
+    if _ACCESSORY.search(title) and not required & _ACCESSORY_QUERY:
+        return False
+    identity = set(_compact_units(title).split()) | set(
+        _compact_units(_normalized_fields(item, ('brand', 'model', 'mpn', 'gtin', 'ean'))).split()
+    )
+    leaf = ' '.join(
+        normalize_query(re.split(r'\s*[>›|/]\s*', str(item.get(field) or ''))[-1])
+        for field in ('categoryName', 'categoryPath')
+    ).strip()
+    evidence = f' {title} {leaf} '
+    for group in product_types:
+        # AirPods can answer a generic headphones search, but a search for
+        # AirPods must still match that product line explicitly.
+        if group is _PRODUCT_TYPES[1] and ' airpods ' in evidence:
+            continue
+        if not any(f' {term} ' in evidence for term in group):
+            return False
+    if not required:
+        return bool(product_types)
+    missing = required - identity
+    if not missing:
+        return True
+    if missing <= _BROAD_TERMS:
+        category = _normalized_fields(item, _CATEGORY_FIELDS)
+        for word in missing:
+            group = _ALIAS_TO_GROUP.get(word)
+            if not group or not (
+                _contains_intent_term(title, group) or _contains_intent_term(category, group)
+            ):
+                return False
+        return True
+    return False
 
 
 def _contains_intent_term(text: str, intent_group: str) -> bool:
@@ -681,10 +783,14 @@ def rank_search_results(
     tokens = tokenize(query)
     intent = detect_intent(tokens)
     expanded = intent.get('expandedTokens') or tokens
+    required, product_types = _query_constraints(query)
+    has_query = bool(query.strip())
 
     # First pass: score generic relevance and classify intent relevance.
     scored_candidates: list[dict[str, Any]] = []
     for item in candidates:
+        if has_query and not _matches_catalog_query(item, required, product_types):
+            continue
         match = compute_match_score(item, tokens, expanded, intent)
         base_rank = compute_smart_rank(item, match)
         intent_boost, intent_relevant, clear_mismatch = compute_intent_relevance(
@@ -736,10 +842,6 @@ def rank_search_results(
             candidate['base_rank'],
             item,
         ))
-
-    # A query that matches nothing must not fall back to the whole catalog.
-    if tokens:
-        scored = [row for row in scored if row[2] > 0]
 
     # Intent boost and text match break ties caused by the public 0–100 score cap.
     scored.sort(key=lambda x: x[:4], reverse=True)
