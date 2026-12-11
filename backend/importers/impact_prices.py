@@ -188,6 +188,9 @@ def _was_converted(raw_price: float, corrected: float) -> bool:
 # although the merchant's exact US offer is USD 29.99. Quarantine prices
 # until the partner feed's currency and market provenance are reconciled.
 _UNVERIFIED_PRICE_CAMPAIGNS = {"18359"}
+# US-labeled Lumibricks feed links Canada and Europe variants. A currency
+# match alone does not establish that the specific variant ships to the US.
+_UNVERIFIED_VARIANT_CAMPAIGNS = {"17189"}
 # Product page defaults to the whole FLEXTAIL kit at USD 118.99 while
 # the feed's USD 29.99 row names the whole kit and links to no exact variant.
 # Hold this ID until the merchant feed identifies the package it prices.
@@ -203,9 +206,15 @@ def impact_campaign_price_quarantined(campaign_id: Any, product_id: Any = "") ->
     """Gate the price for a conflicting campaign or a specific ambiguous item."""
     campaign = str(campaign_id or "").strip()
     identity = str(product_id or "").strip()
-    return identity in _UNVERIFIED_PRICE_PRODUCTS or campaign in _UNVERIFIED_PRICE_CAMPAIGNS or any(
-        identity.startswith(f"impact_{blocked}_") for blocked in _UNVERIFIED_PRICE_CAMPAIGNS
+    return (
+        identity in _UNVERIFIED_PRICE_PRODUCTS
+        or _matches_campaign_hold(campaign, identity, _UNVERIFIED_PRICE_CAMPAIGNS)
+        or _matches_campaign_hold(campaign, identity, _UNVERIFIED_VARIANT_CAMPAIGNS)
     )
+
+
+def _matches_campaign_hold(campaign: str, identity: str, blocked: set[str]) -> bool:
+    return campaign in blocked or any(identity.startswith(f"impact_{key}_") for key in blocked)
 
 
 def impact_offer_currency(item: dict[str, Any]) -> str | None:
@@ -239,9 +248,13 @@ def unavailable_stock(value: Any) -> bool:
 def impact_offer_exclusion_reason(item: dict[str, Any], market: str) -> str | None:
     if str(item.get("source") or "").strip().lower() not in {"impact_api", "impact"}:
         return None
-    if str(item.get("id") or "").strip() in _UNVERIFIED_PRICE_PRODUCTS:
+    identity = str(item.get("id") or "").strip()
+    campaign = str(item.get("campaignId") or "").strip()
+    if identity in _UNVERIFIED_PRICE_PRODUCTS or _matches_campaign_hold(
+        campaign, identity, _UNVERIFIED_VARIANT_CAMPAIGNS
+    ):
         return "merchant_variant_unverified"
-    if impact_campaign_price_quarantined(item.get("campaignId"), item.get("id")):
+    if _matches_campaign_hold(campaign, identity, _UNVERIFIED_PRICE_CAMPAIGNS):
         return "merchant_currency_unverified"
     code = impact_offer_currency(item)
     if code is None:

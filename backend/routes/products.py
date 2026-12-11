@@ -10,7 +10,6 @@ from pydantic import BaseModel, Field
 
 from core.firebase import db
 from core.market_config import normalize_market, SUPPORTED_MARKETS
-from importers.impact_prices import impact_offer_currency
 from services.catalog_edge_cache import (
     catalog_cache,
     HOME_FEED_FRESH_TTL, HOME_FEED_STALE_TTL,
@@ -352,8 +351,6 @@ async def search_products(payload: ProductSearchRequest):
         seen_fp: set[str] = set()
 
         for raw in raw_docs:
-            if market in {"es", "us"} and impact_offer_currency(raw) != SUPPORTED_MARKETS[market]["currency"]:
-                continue
             item = prepare_public_product(raw, market)
             if not is_usable_public_product(item, market):
                 continue

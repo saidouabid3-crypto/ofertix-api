@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from hashlib import sha256
+from math import isfinite
 from typing import Any
 from uuid import uuid4
 
@@ -31,7 +33,7 @@ def _price(data: dict[str, Any]) -> float | None:
             value = float(data.get(key) or 0)
         except (TypeError, ValueError):
             continue
-        if value > 0:
+        if isfinite(value) and value > 0:
             return value
     return None
 
@@ -87,6 +89,17 @@ class PriceAlertService:
         store = str(raw.get("store") or raw.get("source") or "")[:80]
         now = _now()
         existing = self._active_for_product(database, uid, product_id)
+        previous = (existing.to_dict() or {}) if existing is not None else {}
+        variant_fields = ("source", "store", "sku", "gtin", "size", "variantId", "productUrl")
+        identity = sha256(
+            repr(tuple(str(raw.get(key) or "").strip() for key in variant_fields)).encode()
+        ).hexdigest()
+        same_quote = (
+            known_market(previous.get("countryCode") or previous.get("country")) == market
+            and str(previous.get("currency") or "").strip().upper() == source_currency
+            and previous.get("baselineOfferIdentity") == identity
+        )
+        prior_baseline = _price({"newPrice": previous.get("baselinePrice")}) if same_quote else None
         payload = {
             "userId": uid,
             "productId": product_id,
@@ -97,7 +110,8 @@ class PriceAlertService:
             "store": store,
             "currentPrice": current,
             "newPrice": current,
-            "baselinePrice": current if existing is None else existing.to_dict().get("baselinePrice") or current,
+            "baselinePrice": prior_baseline if prior_baseline is not None else current,
+            "baselineOfferIdentity": identity,
             "targetPrice": target_price,
             "currency": source_currency,
             "countryCode": market,
@@ -113,7 +127,7 @@ class PriceAlertService:
             created = True
         else:
             alert_id = existing.id
-            payload["createdAt"] = (existing.to_dict() or {}).get("createdAt") or now
+            payload["createdAt"] = previous.get("createdAt") or now
             existing.reference.set(payload, merge=True)
             created = False
         stored = database.collection("price_alerts").document(alert_id).get().to_dict() or payload

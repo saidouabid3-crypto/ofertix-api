@@ -441,19 +441,29 @@ def _load_shards(client: Any) -> list[dict[str, Any]] | None:
     meta = _read_doc(client, SEARCH_META, "shard_gets")
     if meta is None or meta.get("version") != PRODUCT_SNAPSHOT_VERSION:
         return None
+    generation = meta.get("builtAt")
     count = meta.get("shards")
-    if not isinstance(count, int) or count < 0 or count > 40:
+    expected_rows = meta.get("count")
+    if (
+        not isinstance(generation, str)
+        or not generation
+        or type(count) is not int
+        or not 0 <= count <= 40
+        or type(expected_rows) is not int
+        or expected_rows < 0
+    ):
         return None
-    if count == 0:
-        return []
     rows: list[dict[str, Any]] = []
     for index in range(count):
         doc = _read_doc(client, SEARCH_SHARD.format(index=index), "shard_gets")
-        items = _product_items(doc)
-        if items is None:
+        # A writer replaces the shards before publishing the manifest.
+        if doc is None or doc.get("builtAt") != generation:
             return None
-        rows.extend(item for item in items if isinstance(item, dict))
-    return rows
+        items = _product_items(doc)
+        if not items:
+            return None
+        rows.extend(items)
+    return rows if len(rows) == expected_rows else None
 
 
 def memory_index() -> list[dict[str, Any]] | None:

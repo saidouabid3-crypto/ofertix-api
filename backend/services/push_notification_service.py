@@ -11,17 +11,17 @@ logger = logging.getLogger("ofertix.push")
 _SUPPORTED_LANGS = {"en", "es", "ar", "fr"}
 
 _TITLE: dict[str, str] = {
-    "en": "Price drop alert",
-    "es": "Alerta de bajada de precio",
-    "ar": "تنبيه انخفاض السعر",
-    "fr": "Alerte baisse de prix",
+    "en": "Listed price alert",
+    "es": "Alerta de precio del catálogo",
+    "ar": "تنبيه سعر الكتالوج",
+    "fr": "Alerte de prix du catalogue",
 }
 
 _BODY: dict[str, str] = {
-    "en": "{name} dropped to {new:.2f} {currency}",
-    "es": "{name} bajó a {new:.2f} {currency}",
-    "ar": "انخفض سعر {name} إلى {new:.2f} {currency}",
-    "fr": "{name} est passé à {new:.2f} {currency}",
+    "en": "{name}: listed at {new:.2f} {currency}. Check the store.",
+    "es": "{name}: precio anunciado {new:.2f} {currency}. Compruébalo en la tienda.",
+    "ar": "{name}: السعر المعروض {new:.2f} {currency}. تحقق من السعر في المتجر.",
+    "fr": "{name} : prix affiché {new:.2f} {currency}. Vérifiez en boutique.",
 }
 
 _MESSAGE_TITLE: dict[str, str] = {

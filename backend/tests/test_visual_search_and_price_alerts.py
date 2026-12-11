@@ -359,6 +359,9 @@ def test_checker_triggers_a_drop_when_no_target_is_set(monkeypatch):
     async def send(**kwargs):
         assert kwargs["user_id"] == "user-1"
         assert kwargs["data"]["type"] == "price_drop"
+        assert kwargs["title"] == "Listed price alert"
+        assert "Check the current price in the store" in kwargs["body"]
+        assert "dropped" not in kwargs["body"]
         return True
 
     monkeypatch.setattr(service, "_resolve_latest_price", latest)
@@ -410,3 +413,31 @@ def test_stored_price_cannot_fire_alert_when_live_offer_is_missing(monkeypatch):
     assert result["triggered"] == 0
     assert doc.data.get("triggered") is not True
     assert doc.data["lastError"] == "could not resolve product price"
+
+
+def test_resaving_alert_does_not_compare_an_old_currency_or_variant(client, monkeypatch):
+    store = _Store()
+    product = {
+        "name": "Exact case", "image": "https://example.com/case.jpg",
+        "store": "Merchant", "newPrice": 120, "currency": "EUR",
+        "countryCode": "es", "size": "small", "visibleToUsers": True, "status": "active",
+    }
+    store.collection("products").data["p1"] = product
+    monkeypatch.setattr("core.firebase.db", store)
+    app.dependency_overrides[require_active_user] = lambda: {"uid": "user-1"}
+
+    def save(country, currency):
+        response = client.post(
+            "/api/price-alerts",
+            json={"productId": "p1", "countryCode": country, "currency": currency},
+        )
+        assert response.status_code == 200
+        return response.json()["data"]["alert"]
+
+    assert save("es", "EUR")["baselinePrice"] == 120
+    product.update(countryCode="us", currency="USD", newPrice=100)
+    assert save("us", "USD")["baselinePrice"] == 100
+    product.update(newPrice=95)
+    assert save("us", "USD")["baselinePrice"] == 100
+    product.update(size="large", newPrice=90)
+    assert save("us", "USD")["baselinePrice"] == 90

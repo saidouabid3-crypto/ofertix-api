@@ -195,3 +195,38 @@ def test_alert_price_requires_actual_currency_destination_and_visibility():
     assert alert_price_quote({**sample, "publicVisible": False}, "us", "USD") is None
     assert alert_price_quote({**sample, "stockAvailability": "Sold out"}, "us", "USD") is None
     assert alert_price_quote({**sample, "isExpired": True}, "us", "USD") is None
+
+
+def test_non_impact_offers_need_explicit_market_currency():
+    for market, expected, wrong in (("es", "EUR", "USD"), ("us", "USD", "EUR")):
+        row = {
+            "id": "merchant-model", "title": "Exact model", "store": "Merchant",
+            "source": "merchant_api", "image": "https://example.com/image.jpg",
+            "newPrice": 19.95, "country": market, "status": "active",
+            "visibleToUsers": True,
+        }
+        for invalid in ({}, {"currency": wrong}, {"currency": expected, "currencyCode": wrong}):
+            assert not is_usable_public_product(prepare_public_product({**row, **invalid}, market), market)
+        clean = prepare_public_product({**row, "currency": expected}, market)
+        assert clean["currency"] == expected
+        assert is_usable_public_product(clean, market)
+
+
+def test_correct_dollar_currency_cannot_rescue_wrong_lumibricks_variant():
+    from importers.impact_prices import impact_campaign_price_quarantined
+    from services.public_product_service import alert_price_quote, public_product_exclusion_reason
+
+    for sku in ("15470049558764_67847844462828", "15470145077484_67848071905516"):
+        raw = {
+            **_active_global_product(),
+            "id": f"impact_17189_shopify_US_{sku}",
+            "source": "impact_api",
+            "store": "Lumibricks",
+            "currency": "USD",
+        }
+        prepared = prepare_public_product(raw, "us")
+        assert public_product_exclusion_reason(prepared, "us") == "merchant_variant_unverified"
+        assert alert_price_quote(raw, "us", "USD") is None
+        assert impact_campaign_price_quarantined(None, raw["id"])
+    assert impact_campaign_price_quarantined("17189")
+    assert not impact_campaign_price_quarantined("117189")

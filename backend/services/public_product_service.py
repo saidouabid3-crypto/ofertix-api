@@ -74,13 +74,10 @@ def prepare_public_product(raw: dict[str, Any], market: str) -> dict[str, Any]:
         normalize_item_market_fields(presented, fallback_country=market),
         fallback_country=market,
     )
-    if str(source.get("source") or "").strip().lower() in {"impact_api", "impact"}:
-        # The normalizer defaults unknown prices to EUR for old non-feed
-        # records. Keep missing or conflicted Impact prices unknown.
+    if market in {"es", "us"} or str(source.get("source") or "").strip().lower() in {"impact_api", "impact"}:
+        # Keep all ES/US quotes tied to their explicit original currency.
         currency = impact_offer_currency(source)
         if currency is None:
-            # Do not let a conflicting alias survive and become the only
-            # detectable currency after the normalized field is cleared.
             for field in IMPACT_OFFER_CURRENCY_FIELDS:
                 item.pop(field, None)
         item["currency"] = currency
@@ -106,6 +103,9 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
     issue = impact_offer_exclusion_reason(item, market)
     if issue:
         return issue
+
+    if market in {"es", "us"} and impact_offer_currency(item) != SUPPORTED_MARKETS[market]["currency"]:
+        return "missing_or_wrong_market_offer_currency"
 
     if source == "impact_api" and str(item.get("campaignId") or "") == "27940":
         # A partial ProDirect sweep never deletes unseen documents. Do not

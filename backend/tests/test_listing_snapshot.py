@@ -704,3 +704,37 @@ def test_reel_social_reads_follow_the_page_not_the_candidate_list():
     assert len(items) == 5
     assert len(social) <= 5 * 3
     assert len(social) < 40
+
+
+def test_search_rejects_mixed_rebuild_and_recovers_after_publish(monkeypatch):
+    db = DB()
+    monkeypatch.setattr(listing, "pack_shards", lambda rows: [[row] for row in rows])
+    rows = [{"id": "es-item", "currency": "EUR"}, {"id": "us-item", "currency": "USD"}]
+    listing._store_snapshot(db, rows, rows, source_reads=2)
+    manifest_key = (listing.COLLECTION, listing.SEARCH_META)
+    old_manifest = dict(db.saved[manifest_key])
+    replacement = [{"id": "es-new", "currency": "EUR"}, rows[1]]
+    listing._store_snapshot(db, replacement, replacement, source_reads=2)
+    latest_manifest = db.saved[manifest_key]
+    assert latest_manifest["builtAt"] != old_manifest["builtAt"]
+    db.saved[manifest_key] = old_manifest
+    listing._memory.clear()
+    assert listing.search_index(db) is None
+    assert listing.memory_index() is None
+
+    db.saved[manifest_key] = latest_manifest
+    assert listing.search_index(db) == replacement
+
+
+def test_search_rejects_truncated_shard_and_accepts_published_empty_index():
+    db = DB()
+    rows = [{"id": "a"}, {"id": "b"}]
+    listing._store_snapshot(db, rows, rows, source_reads=2)
+    shard = db.saved[(listing.COLLECTION, listing.SEARCH_SHARD.format(index=0))]
+    shard["items"] = [{"id": "a"}]
+    listing._memory.clear()
+    assert listing.search_index(db) is None
+    assert listing.memory_index() is None
+
+    listing._store_snapshot(db, [], [], source_reads=0)
+    assert listing.search_index(db) == []

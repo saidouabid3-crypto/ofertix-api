@@ -854,8 +854,9 @@ def test_es_search_does_not_mix_currency_or_include_unrelated_titles(monkeypatch
              currency='EUR', currencyCode='USD'),
     ]
     monkeypatch.setattr(listing_snapshot, 'search_index', lambda _db: rows)
-    monkeypatch.setattr(product_routes, 'prepare_public_product', lambda raw, _market: dict(raw))
-    monkeypatch.setattr(product_routes, 'is_usable_public_product', lambda _p, _market: True)
+    for row in rows:
+        row.update(country='es', status='active', visibleToUsers=True,
+                   image='https://img.test/offer.jpg', source='merchant_api')
     monkeypatch.setattr(product_routes, 'load_catalog_config', lambda: {})
     monkeypatch.setattr(product_routes, 'evaluate_public_product',
                         lambda _p, _config: {'visible': True, 'rankScore': 90})

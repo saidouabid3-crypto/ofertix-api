@@ -560,7 +560,8 @@ def build_discovery_feed(
         # Ranking/trust scores and affiliate catalogue amounts are not
         # exact-price verification. Keep the compatibility key, no badge.
         'verifiedDeals': [],
-        'bestDiscountToday': _take_from_pools([high_discount, diverse, ranked], used, 8),
+        # Unverified catalogue pairs are not a merchant-confirmed discount.
+        'bestDiscountToday': [] if market in {'es', 'us'} else _take_from_pools([high_discount, diverse, ranked], used, 8),
         'freshArrivals': _take_from_pools([fresh, diverse, ranked], used, 8),
         'trendingNow': _take_from_pools([hot_or_trending, diverse, ranked], used, 8),
         'notSeenRecently': _take_from_pools([not_seen, diverse, ranked], used, 10),

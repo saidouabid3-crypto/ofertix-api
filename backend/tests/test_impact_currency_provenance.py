@@ -55,7 +55,12 @@ def test_same_price_gate_on_home_listing_search_detail_and_scan(monkeypatch):
         "unknown-storefront", countryCode="esx", country="esx", availableCountries=[],
     )
     hidden = raw("quarantined-active", trustStatus="quarantined")
-    rows = [BAD, EU, US, wrong_storefront, hidden]
+    wrong_variant = raw(
+        "impact_17189_shopify_US_15470145077484_67848071905516", "USD",
+        store="Lumibricks",
+    )
+    missing_currency = raw("merchant-missing-currency", None, source="merchant_api")
+    rows = [BAD, EU, US, wrong_storefront, hidden, wrong_variant, missing_currency]
     monkeypatch.setattr(listing_snapshot, "feed_window", lambda _: rows)
     monkeypatch.setattr(listing_snapshot, "memory_index", lambda: None)
     monkeypatch.setattr(listing_snapshot, "search_index", lambda _: rows)
@@ -69,7 +74,10 @@ def test_same_price_gate_on_home_listing_search_detail_and_scan(monkeypatch):
     fake_docs = [SimpleNamespace(id=row["id"], exists=True, to_dict=lambda row=row: row)
                  for row in rows]
     db.collection.return_value.where.return_value.limit.return_value.stream.return_value = fake_docs
-    db.collection.return_value.document.return_value.get.return_value = fake_docs[0]
+    docs_by_id = {doc.id: doc for doc in fake_docs}
+    db.collection.return_value.document.side_effect = lambda product_id: SimpleNamespace(
+        get=lambda: docs_by_id[product_id],
+    )
     app = FastAPI()
     app.include_router(products.router)
     app.include_router(scan.router)
@@ -82,8 +90,12 @@ def test_same_price_gate_on_home_listing_search_detail_and_scan(monkeypatch):
             assert [p["id"] for p in result.json()["products"]] == [expected]
             for visible in (home["products"], listing["products"]):
                 assert [p["id"] for p in visible] == [expected]
-            detail = client.get(f"/product-detail/{BAD['id']}?country={market}")
-            assert detail.status_code == 404
+            for blocked in (BAD, wrong_variant, missing_currency):
+                detail = client.get(f"/product-detail/{blocked['id']}?country={market}")
+                assert detail.status_code == 404
+            detail = client.get(f"/product-detail/{expected}?country={market}")
+            assert detail.status_code == 200
+            assert detail.json()["product"]["id"] == expected
             scanned = client.post("/api/scan/product", json={"code": BAD["gtin"], "countryCode": market})
             assert scanned.status_code == 200
             assert [p["id"] for p in scanned.json()["products"]] == [expected]

@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -42,7 +43,7 @@ def test_fetch_rejects_redirects_and_non_product_page_responses(monkeypatch, sta
                                              text=meta("1", "EUR"))
     monkeypatch.setattr(refresh.httpx, "Client", Mock(return_value=client))
     monkeypatch.setattr(refresh, "assert_public_http_url", lambda url: url)
-    assert refresh.fetch_public_price("https://store.example/item", expected_currency="EUR") is None
+    assert refresh.fetch_public_price("https://store.example/item", expected_currency="EUR", expected_offer={"sku": "SKU-1"}) is None
     assert client.get.call_count == 1
 
 
@@ -50,7 +51,7 @@ def test_refresh_updates_only_same_currency_source_and_leaves_partner_feed_alone
     def row(id_, currency, **other):
         return SimpleNamespace(
             id=id_, reference=Mock(), to_dict=lambda: {
-                "productUrl": "https://store.example/item", "currency": currency, "newPrice": 25, **other,
+                "productUrl": "https://store.example/item", "currency": currency, "newPrice": 25, "sku": "SKU-1", **other,
             },
         )
 
@@ -61,8 +62,8 @@ def test_refresh_updates_only_same_currency_source_and_leaves_partner_feed_alone
     db = Mock()
     db.collection.return_value.limit.return_value.stream.return_value = [valid, wrong, no_currency, impact]
     monkeypatch.setattr(refresh, "db", db)
-    fetch = Mock(side_effect=lambda url, expected_currency: refresh.extract_price(
-        meta("19.95", "EUR"), expected_currency=expected_currency,
+    fetch = Mock(side_effect=lambda url, expected_currency, expected_offer: refresh.extract_exact_offer_price(
+        structured("SKU-1"), expected_currency=expected_currency, expected_offer=expected_offer,
     ))
     monkeypatch.setattr(refresh, "fetch_public_price", fetch)
     report = refresh.refresh_batch()
@@ -105,3 +106,50 @@ def test_history_neither_writes_bad_currency_nor_saves_oppo_cents_as_euros(monke
     doc = use.document.return_value.set.call_args.args[0]
     assert doc["currency"] == "EUR"
     assert doc["price"] == 14.90
+
+
+def structured(sku, *, price="19.95", currency="EUR", stock="InStock", offer_type="Offer", **product_fields):
+    return '<script type="application/ld+json">' + json.dumps({
+        "@context": "https://schema.org", "@graph": [
+            {
+                "@type": "Product", "sku": sku, **product_fields,
+                "offers": {
+                    "@type": offer_type, "price": price, "priceCurrency": currency,
+                    "availability": "https://schema.org/" + stock,
+                },
+            },
+        ],
+    }) + "</script>"
+
+
+def test_exact_variant_quote_does_not_use_page_level_bundle_metadata():
+    html = meta("5.00", "EUR") + structured("COMPONENT", price="5.00") + structured("KIT")
+    assert refresh.extract_exact_offer_price(
+        html, expected_currency="EUR", expected_offer={"sku": "KIT"},
+    ) == 19.95
+
+
+@pytest.mark.parametrize("html", [
+    meta("19.95", "EUR"),
+    structured("KIT-OTHER"),
+    structured("KIT", stock="OutOfStock"),
+    structured("KIT", stock="PreOrder"),
+    structured("KIT", offer_type="AggregateOffer"),
+    structured("KIT", currency="USD"),
+    structured("KIT") + structured("KIT", price="20"),
+    structured("KIT", gtin13="1234567890123"),
+])
+def test_refresh_will_not_certify_an_ambiguous_or_unbuyable_offer(html):
+    assert refresh.extract_exact_offer_price(
+        html, expected_currency="EUR",
+        expected_offer={"sku": "KIT", "gtin": "4006381333931"},
+    ) is None
+
+
+def test_gtin_match_still_requires_the_right_exact_market():
+    page = structured("KIT", currency="USD", gtin13="4006381333931")
+    assert refresh.extract_exact_offer_price(
+        page, expected_currency="USD", expected_offer={"gtin": "4006381333931"},
+    ) == 19.95
+    assert refresh.extract_exact_offer_price(page, expected_currency="EUR", expected_offer={"gtin": "4006381333931"}) is None
+    assert refresh.extract_exact_offer_price(page, expected_currency="USD", expected_offer={}) is None

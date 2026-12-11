@@ -191,7 +191,7 @@ class PriceAlertCheckerService:
             if onesignal_service.is_configured():
                 push_sent = await onesignal_service.send_to_user(
                     user_id=user_id,
-                    title="Price drop alert",
+                    title="Listed price alert",
                     body=self._notification_body(
                         product_name, latest_price, currency, target_price
                     ),
@@ -240,12 +240,11 @@ class PriceAlertCheckerService:
     def _notification_body(
         product_name: str, latest_price: float, currency: str, target_price: float | None
     ) -> str:
+        listed = f"{product_name}: listed at {latest_price:.2f} {currency}"
         if target_price is not None:
-            return (
-                f"{product_name} dropped to {latest_price:.2f} {currency} "
-                f"(your target: {target_price:.2f})"
-            )
-        return f"{product_name} dropped to {latest_price:.2f} {currency}"
+            listed += f" (your target: {target_price:.2f})"
+        return f"{listed}. Check the current price in the store."
+
 
     # ── Price resolution ───────────────────────────────────────────────────────
 
@@ -291,7 +290,7 @@ class PriceAlertCheckerService:
         record: dict[str, Any] = {
             "userId": user_id,
             "type": "price_drop",
-            "title": f"Price drop: {product_name}" if product_name else "Price drop alert",
+            "title": "Listed price alert",
             "body": self._notification_body(product_name, latest_price, currency, target_price),
             "productId": product_id,
             "productName": product_name,
