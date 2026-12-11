@@ -621,10 +621,12 @@ def test_home_feed_missing_snapshot_does_not_read_800(monkeypatch):
     assert elapsed < 3
 
 
-def test_product_detail_uses_the_index_instead_of_a_scan(monkeypatch):
+@pytest.mark.parametrize("fails", [False, True])
+def test_product_detail_never_reopens_a_stale_snapshot(monkeypatch, fails):
+    from fastapi import HTTPException
     from routes import products as product_routes
 
-    class _Broken:
+    class _Catalog:
         def collection(self, _name):
             return self
 
@@ -632,18 +634,20 @@ def test_product_detail_uses_the_index_instead_of_a_scan(monkeypatch):
             return self
 
         def get(self):
-            raise RuntimeError("firestore get failed")
+            if fails:
+                raise RuntimeError("firestore get failed")
+            return type("Missing", (), {"exists": False})()
 
     listing.prime_index([
         _product("REVEL", "SEAT Ibiza 3", "automotive") | {"id": "revel-3"},
     ])
-    monkeypatch.setattr(product_routes, "db", _Broken())
-    monkeypatch.setattr(product_routes, "_stream_products", lambda _n: (_ for _ in ()).throw(AssertionError("scan")))
-    found = product_routes._cached_product("revel-3")
-    assert found is not None and found["store"] == "REVEL"
-    item = asyncio.run(product_routes._load_public_product("revel-3", "es"))
-    assert item is not None
-    assert item["category"] == "automotive"
+    monkeypatch.setattr(product_routes, "db", _Catalog())
+    if fails:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(product_routes._load_public_product("revel-3", "es"))
+        assert error.value.status_code == 503
+    else:
+        assert asyncio.run(product_routes._load_public_product("revel-3", "es")) is None
 
 
 def test_reel_social_reads_follow_the_page_not_the_candidate_list():

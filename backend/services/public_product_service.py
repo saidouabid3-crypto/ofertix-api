@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any
 
+from core.market_config import SUPPORTED_MARKETS, known_market
 from importers.impact_prices import (
     IMPACT_OFFER_CURRENCY_FIELDS,
     impact_offer_currency,
@@ -158,6 +159,23 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
 
 def is_usable_public_product(item: dict[str, Any], market: str) -> bool:
     return public_product_exclusion_reason(item, market) is None
+
+
+def alert_price_quote(raw: dict[str, Any], market: str, currency: str = "") -> tuple[float, str] | None:
+    """Resolve a current, eligible catalogue amount; never reuse an alert's old price."""
+    selected = known_market(market)
+    if selected in {None, "other"}:
+        return None
+    declared = impact_offer_currency(raw)
+    if not declared or declared != SUPPORTED_MARKETS[selected]["currency"]:
+        return None
+    requested = str(currency or "").strip().upper()
+    if requested and declared != requested:
+        return None
+    item = prepare_public_product(raw, selected)
+    if not is_usable_public_product(item, selected):
+        return None
+    return float(item.get("newPrice") or item.get("price")), declared
 
 
 def sanitize_public_product(item: dict[str, Any]) -> dict[str, Any]:

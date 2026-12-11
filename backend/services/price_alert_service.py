@@ -8,12 +8,9 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from importers.impact_prices import (
-    impact_campaign_price_quarantined,
-    impact_offer_currency,
-    impact_offer_exclusion_reason,
-    unavailable_stock,
-)
+from core.market_config import known_market
+from importers.impact_prices import impact_campaign_price_quarantined
+from services.public_product_service import alert_price_quote
 
 
 def _now() -> str:
@@ -79,17 +76,11 @@ class PriceAlertService:
         if not product.exists:
             raise HTTPException(status_code=404, detail="Product not found")
         raw = {**(product.to_dict() or {}), "id": product_id}
-        market = (country_code or "es").strip().lower()
-        if (unavailable_stock(raw.get("stockAvailability"))
-                or impact_campaign_price_quarantined(raw.get("campaignId"), product_id)
-                or impact_offer_exclusion_reason(raw, market)):
-            raise HTTPException(status_code=422, detail="This product does not have a verified price to watch")
-        source_currency = impact_offer_currency(raw) if raw.get("source") in {"impact_api", "impact"} else None
-        if source_currency and currency and currency.strip().upper() != source_currency:
-            raise HTTPException(status_code=422, detail="Alert currency must match the merchant offer")
-        current = _price(raw)
-        if current is None:
-            raise HTTPException(status_code=422, detail="This product has no price to watch")
+        market = known_market(country_code or "es")
+        quote = alert_price_quote(raw, market or "", currency)
+        if quote is None:
+            raise HTTPException(status_code=422, detail="This product does not have an available price in your market")
+        current, source_currency = quote
 
         name = str(raw.get("name") or raw.get("title") or raw.get("fullTitle") or product_id).strip()[:200]
         image = str(raw.get("image") or raw.get("mainImage") or "")[:700]
@@ -108,8 +99,8 @@ class PriceAlertService:
             "newPrice": current,
             "baselinePrice": current if existing is None else existing.to_dict().get("baselinePrice") or current,
             "targetPrice": target_price,
-            "currency": (source_currency or currency or str(raw.get("currency") or "EUR")).upper()[:3],
-            "countryCode": (country_code or "es").lower()[:8],
+            "currency": source_currency,
+            "countryCode": market,
             "active": True,
             "triggered": False,
             "source": "api",

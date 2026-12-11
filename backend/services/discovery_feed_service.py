@@ -511,8 +511,6 @@ def build_discovery_feed(
     diverse = _apply_diversity(ranked, limit=limit)
 
     # --- Specialty sub-lists for named sections ---
-    trust_ok = [p for p in ranked if str(p.get('trustStatus') or '').lower() in ('trusted', 'ok')]
-
     high_discount = sorted(
         [p for p in ranked if _real_discount_ratio(p) > 0],
         key=_real_discount_ratio,
@@ -559,7 +557,9 @@ def build_discovery_feed(
         'recentlyAdded': _take_from_pools([fresh, diverse, ranked], used, 12),
         'surpriseDeals': _take_from_pools([surprise_ranked, diverse, ranked], used, 12),
         # --- New discovery sections ---
-        'verifiedDeals': _take_from_pools([trust_ok, diverse, ranked], used, 8),
+        # Ranking/trust scores and affiliate catalogue amounts are not
+        # exact-price verification. Keep the compatibility key, no badge.
+        'verifiedDeals': [],
         'bestDiscountToday': _take_from_pools([high_discount, diverse, ranked], used, 8),
         'freshArrivals': _take_from_pools([fresh, diverse, ranked], used, 8),
         'trendingNow': _take_from_pools([hot_or_trending, diverse, ranked], used, 8),

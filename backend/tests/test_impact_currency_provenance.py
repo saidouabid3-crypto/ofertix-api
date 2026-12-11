@@ -116,12 +116,12 @@ def test_quarantined_or_currency_mismatched_offer_cannot_trigger_alerts(monkeypa
     monkeypatch.setattr(alerts, "db", db)
     checker = alerts.PriceAlertCheckerService()
     get = db.collection.return_value.document.return_value.get
-    assert asyncio.run(checker._resolve_latest_price(BAD["id"], 29.99, "es", "EUR")) is None
+    assert asyncio.run(checker._resolve_latest_price(BAD["id"], "es", "EUR")) is None
     get.assert_not_called()
     get.return_value = SimpleNamespace(exists=True, to_dict=lambda: US)
-    assert asyncio.run(checker._resolve_latest_price("fixture-us", 30, "es", "EUR")) is None
-    assert asyncio.run(checker._resolve_latest_price("fixture-us", 30, "us", "USD")) == 29.99
-    assert asyncio.run(checker._resolve_latest_price("fixture-us", 30, "us", "EUR")) is None
+    assert asyncio.run(checker._resolve_latest_price("fixture-us", "es", "EUR")) is None
+    assert asyncio.run(checker._resolve_latest_price("fixture-us", "us", "USD")) == 29.99
+    assert asyncio.run(checker._resolve_latest_price("fixture-us", "us", "EUR")) is None
 
 
 def test_quarantined_existing_saved_item_is_preserved_without_wrong_price(monkeypatch):

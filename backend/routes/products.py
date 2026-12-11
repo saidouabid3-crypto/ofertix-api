@@ -53,20 +53,6 @@ def _require_catalog() -> None:
         raise HTTPException(status_code=503, detail="Catalog is temporarily unavailable")
 
 
-def _cached_product(product_id: str) -> dict | None:
-    """Find one product in the listing already in memory. Does not scan."""
-    from services.listing_snapshot import memory_index, product_page
-
-    pools = [memory_index(), product_page(db)]
-    for pool in pools:
-        if not pool:
-            continue
-        for raw in pool:
-            if str(raw.get("id") or "") == product_id:
-                return raw
-    return None
-
-
 def _stream_products(read_limit: int) -> list[dict]:
     """Visible products from the shared cached snapshot.
 
@@ -151,19 +137,14 @@ async def _load_public_product(product_id: str, market: str) -> dict | None:
         return sanitize_public_product(item)
 
     try:
-        doc = await asyncio.to_thread(
-            db.collection("products").document(product_id).get
-        )
-        if doc.exists:
-            raw = {"id": doc.id, **(doc.to_dict() or {})}
-            return _prepare(raw)
-    except Exception:
-        pass
-
-    cached = await asyncio.to_thread(_cached_product, product_id)
-    if cached is None:
+        doc = await asyncio.to_thread(db.collection("products").document(product_id).get)
+    except Exception as exc:
+        # A stale shelf can suggest an item, but never reopen a deleted,
+        # withdrawn or uncheckable listing as if it were current.
+        raise HTTPException(status_code=503, detail="Offer is temporarily unavailable") from exc
+    if not doc.exists:
         return None
-    return _prepare(cached)
+    return _prepare({**(doc.to_dict() or {}), "id": doc.id})
 
 
 def _build_products_response(

@@ -181,3 +181,17 @@ def test_unqualified_ezy_travel_kit_is_held_without_blocking_other_flextail_skus
     assert public_product_exclusion_reason(product, "us") == "merchant_variant_unverified"
     other = {**raw, "id": "impact_47696_another_offer", "name": "Other item"}
     assert is_usable_public_product(prepare_public_product(slim_product(other), "us"), "us")
+
+
+def test_alert_price_requires_actual_currency_destination_and_visibility():
+    from services.public_product_service import alert_price_quote
+
+    sample = {**_active_global_product(), "source": "merchant", "currency": "USD"}
+    assert alert_price_quote(sample, "us", "USD") == (17.32, "USD")
+    assert alert_price_quote(sample, "es", "EUR") is None
+    assert alert_price_quote(sample, "us", "EUR") is None
+    assert alert_price_quote(sample, "", "USD") is None
+    assert alert_price_quote({**sample, "currency": None}, "us", "USD") is None
+    assert alert_price_quote({**sample, "publicVisible": False}, "us", "USD") is None
+    assert alert_price_quote({**sample, "stockAvailability": "Sold out"}, "us", "USD") is None
+    assert alert_price_quote({**sample, "isExpired": True}, "us", "USD") is None

@@ -533,6 +533,7 @@ class TestBuildDiscoveryFeed:
             'trendingNow', 'notSeenRecently', 'forYouToday',
         }
         assert required.issubset(set(sections.keys()))
+        assert sections['verifiedDeals'] == []
 
     def test_home_sections_do_not_duplicate_product_ids(self, mock_firestore):
         feed = build_discovery_feed(country='es', limit=30, day_seed=SEED, variant='A')
