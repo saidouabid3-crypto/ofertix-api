@@ -3,7 +3,7 @@ from typing import Optional
 from uuid import uuid4
 
 from core.firebase import db
-from services.reel_visibility import is_public_feed_reel
+from services.reel_visibility import invalidate_reel_feed, is_public_feed_reel
 
 
 class SmartReelRepository:
@@ -223,8 +223,10 @@ class SmartReelRepository:
         }
         self.comments_collection.document(comment_id).set(comment)
         reel_data = reel_doc.to_dict() or {}
-        reel_ref.update({'comments': int(reel_data.get('comments', 0)) + 1, 'updated_at': now})
-        return comment
+        count = int(reel_data.get('comments', 0)) + 1
+        reel_ref.update({'comments': count, 'updated_at': now})
+        invalidate_reel_feed()
+        return {**comment, 'comments_count': count}
 
     def list_comments(self, reel_id: str, limit: int = 50) -> list[dict]:
         limit = max(1, min(limit, 100))
@@ -319,11 +321,13 @@ class SmartReelRepository:
             like_ref.delete()
             new_likes = max(0, current_likes - 1)
             self.collection.document(reel_id).update({'likes': new_likes, 'updated_at': now})
+            invalidate_reel_feed()
             return {'is_liked': False, 'likes': new_likes}
         else:
             like_ref.set({'reel_id': reel_id, 'viewer_id': viewer_id, 'created_at': now})
             new_likes = current_likes + 1
             self.collection.document(reel_id).update({'likes': new_likes, 'updated_at': now})
+            invalidate_reel_feed()
             return {'is_liked': True, 'likes': new_likes}
 
     def toggle_save(self, reel_id: str, viewer_id: str) -> dict:
@@ -347,11 +351,13 @@ class SmartReelRepository:
             save_ref.delete()
             new_saves = max(0, current_saves - 1)
             self.collection.document(reel_id).update({'saves': new_saves, 'updated_at': now})
+            invalidate_reel_feed()
             return {'is_saved': False, 'saves': new_saves}
         else:
             save_ref.set({'reel_id': reel_id, 'viewer_id': viewer_id, 'created_at': now})
             new_saves = current_saves + 1
             self.collection.document(reel_id).update({'saves': new_saves, 'updated_at': now})
+            invalidate_reel_feed()
             return {'is_saved': True, 'saves': new_saves}
 
     def _attach_social_state(self, reel: dict, viewer_id: Optional[str] = None) -> dict:

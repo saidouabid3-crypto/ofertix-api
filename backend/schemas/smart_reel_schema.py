@@ -154,3 +154,4 @@ class SmartReelCommentOut(BaseModel):
     username: str = ''
     text: str
     created_at: datetime
+    comments_count: Optional[int] = Field(default=None, ge=0)

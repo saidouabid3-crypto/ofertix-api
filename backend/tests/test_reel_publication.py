@@ -24,6 +24,7 @@ class MemoryReels:
         return SimpleNamespace(
             set=lambda value: store.__setitem__(key, dict(value)),
             update=lambda value: store[key].update(value),
+            delete=lambda: store.pop(key, None),
             get=lambda: self.snapshot(key)
         )
 
@@ -90,3 +91,32 @@ def test_approval_does_not_make_test_uploads_public(monkeypatch):
     receipt = admin.approve_reel('clip', 'owner', '')
     assert receipt['status'] == 'approved' and receipt['visibleToUsers'] is False
     assert not is_public_feed_reel(docs.rows['clip'])
+
+
+def test_persisted_engagement_invalidates_an_already_warmed_feed():
+    docs = MemoryReels()
+    docs.rows['clip'] = {'title': 'Oferta de cocina', 'store': 'A store', 'status': 'approved',
+                         'visibleToUsers': True, 'creator_id': 'creator',
+                         'comments': 0, 'likes': 0, 'saves': 0}
+    repo = SmartReelRepository.__new__(SmartReelRepository)
+    repo.collection = docs
+    repo.comments_collection = MemoryReels()
+    repo.likes_collection = MemoryReels()
+    repo.saves_collection = MemoryReels()
+    repo.follows_collection = MemoryReels()
+    repo.reports_collection = MemoryReels()
+    public_cache.invalidate('reels_approved:')
+
+    def row():
+        return repo.list_feed(viewer_id='alice')[0][0]
+
+    assert row()['comments'] == 0
+    for count in (1, 2):
+        receipt = repo.add_comment('clip', 'Useful', user_id='alice')
+        assert receipt['text'] == 'Useful' and receipt['comments_count'] == count
+        assert row()['comments'] == count
+    for field in ('likes', 'saves'):
+        toggle = repo.toggle_like if field == 'likes' else repo.toggle_save
+        for actor, count in [('alice', 1), ('bob', 2), ('alice', 1), ('bob', 0)]:
+            assert toggle('clip', actor)[field] == count
+            assert row()[field] == count
