@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from core.firebase import db
 from core.market_config import normalize_market, SUPPORTED_MARKETS
+from importers.impact_prices import impact_offer_currency
 from services.catalog_edge_cache import (
     catalog_cache,
     HOME_FEED_FRESH_TTL, HOME_FEED_STALE_TTL,
@@ -40,6 +41,9 @@ class ProductSearchRequest(BaseModel):
     minDiscount: int | None = Field(default=None, ge=0, le=100)
     trustedOnly: bool = False
     sort: str = Field(default="smart", max_length=32)
+
+SEARCH_RELEVANCE_VERSION = 2
+_SEARCH_CACHE_REVISION = "identity-and-currency-v1"
 
 router = APIRouter()
 
@@ -327,6 +331,7 @@ async def search_products(payload: ProductSearchRequest):
 
     key = catalog_cache.build_key(
         "search",
+        normalization_version=_SEARCH_CACHE_REVISION,
         country=market,
         q=q.lower() or None,
         category=wanted_category or None,
@@ -366,6 +371,8 @@ async def search_products(payload: ProductSearchRequest):
         seen_fp: set[str] = set()
 
         for raw in raw_docs:
+            if market in {"es", "us"} and impact_offer_currency(raw) != SUPPORTED_MARKETS[market]["currency"]:
+                continue
             item = prepare_public_product(raw, market)
             if not is_usable_public_product(item, market):
                 continue
@@ -381,7 +388,7 @@ async def search_products(payload: ProductSearchRequest):
             if not decision["visible"]:
                 continue
             item["publicRankScore"] = decision["rankScore"]
-            candidates.append(item)
+            candidates.append(sanitize_public_product(item))
 
         # Smart search ranking engine
         smart = rank_search_results(
@@ -401,6 +408,7 @@ async def search_products(payload: ProductSearchRequest):
             "country": market,
             "currency": SUPPORTED_MARKETS[market]["currency"],
             "count": len(smart["ranked_products"]),
+            "relevanceVersion": SEARCH_RELEVANCE_VERSION,
             "products": smart["ranked_products"],
             # New enrichment fields (non-breaking for old Flutter clients)
             "suggestions": smart["suggestions"],
