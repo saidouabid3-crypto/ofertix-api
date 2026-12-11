@@ -23,13 +23,13 @@ from fastapi.responses import JSONResponse
 from core.api_errors import localized_error_response
 from core.firebase import db
 from core.market_config import SUPPORTED_MARKETS, normalize_market
+from importers.impact_prices import impact_offer_exclusion_reason
 from schemas.scan_schema import ScanRequest, ScanResponse
 from services.offer_comparison import canonical_gtin
 from services.public_product_service import (
     is_usable_public_product, prepare_public_product, sanitize_public_product,
 )
-from utils.market_filter import item_available_for_country, normalize_item_market_fields
-from utils.product_standard import normalize_product
+from utils.market_filter import item_available_for_country
 
 logger = logging.getLogger("ofertix.scan")
 
@@ -176,10 +176,9 @@ async def scan_product(request: ScanRequest, http_request: Request) -> Any:
             # ProDirect listing. This merchant uses the exact lookup above.
             if raw.get("source") == "impact_api" and str(raw.get("campaignId")) == "27940":
                 continue
-            item = normalize_product(
-                normalize_item_market_fields(raw, fallback_country=market),
-                fallback_country=market,
-            )
+            if impact_offer_exclusion_reason(raw, market):
+                continue
+            item = prepare_public_product(raw, market)
             if not _usable(item, market):
                 continue
 

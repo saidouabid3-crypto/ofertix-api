@@ -3,7 +3,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from importers.impact_prices import present_stored_catalog
+from importers.impact_prices import (
+    IMPACT_OFFER_CURRENCY_FIELDS,
+    impact_offer_currency,
+    impact_offer_exclusion_reason,
+    present_stored_catalog,
+)
 from utils.market_filter import item_available_for_country, normalize_item_market_fields
 from utils.product_standard import normalize_product
 
@@ -66,6 +71,16 @@ def prepare_public_product(raw: dict[str, Any], market: str) -> dict[str, Any]:
         normalize_item_market_fields(presented, fallback_country=market),
         fallback_country=market,
     )
+    if str(source.get("source") or "").strip().lower() == "impact_api":
+        # The normalizer defaults unknown prices to EUR for old non-feed
+        # records. Keep missing or conflicted Impact prices unknown.
+        currency = impact_offer_currency(source)
+        if currency is None:
+            # Do not let a conflicting alias survive and become the only
+            # detectable currency after the normalized field is cleared.
+            for field in IMPACT_OFFER_CURRENCY_FIELDS:
+                item.pop(field, None)
+        item["currency"] = currency
     for key in _PRESERVED_CATALOG_FIELDS:
         if key in source:
             item[key] = source[key]
@@ -79,6 +94,9 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
         return "blocked_store"
     if item.get("isExpired") is True:
         return "expired"
+    issue = impact_offer_exclusion_reason(item, market)
+    if issue:
+        return issue
 
     if source == "impact_api" and str(item.get("campaignId") or "") == "27940":
         # A partial ProDirect sweep never deletes unseen documents. Do not

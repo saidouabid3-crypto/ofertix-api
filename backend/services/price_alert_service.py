@@ -8,6 +8,12 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from importers.impact_prices import (
+    impact_campaign_price_quarantined,
+    impact_offer_currency,
+    impact_offer_exclusion_reason,
+)
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -40,6 +46,7 @@ def _public_alert(alert_id: str, data: dict[str, Any]) -> dict[str, Any]:
         target_price = None
     if target_price is not None and target_price <= 0:
         target_price = None
+    held = impact_campaign_price_quarantined(None, data.get("productId"))
     return {
         "id": alert_id,
         "userId": str(data.get("userId") or ""),
@@ -47,12 +54,12 @@ def _public_alert(alert_id: str, data: dict[str, Any]) -> dict[str, Any]:
         "productName": str(data.get("productName") or data.get("name") or ""),
         "productImage": str(data.get("productImage") or data.get("image") or ""),
         "store": str(data.get("store") or ""),
-        "currentPrice": _price(data),
-        "baselinePrice": _price({"newPrice": data.get("baselinePrice")}) or _price(data),
+        "currentPrice": None if held else _price(data),
+        "baselinePrice": None if held else (_price({"newPrice": data.get("baselinePrice")}) or _price(data)),
         "targetPrice": target_price,
         "currency": str(data.get("currency") or "EUR"),
         "countryCode": str(data.get("countryCode") or data.get("country") or ""),
-        "active": data.get("active") is not False,
+        "active": not held and data.get("active") is not False,
         "triggered": data.get("triggered") is True,
         "source": str(data.get("source") or "api"),
         "createdAt": data.get("createdAt"),
@@ -70,7 +77,13 @@ class PriceAlertService:
         product = database.collection("products").document(product_id).get()
         if not product.exists:
             raise HTTPException(status_code=404, detail="Product not found")
-        raw = product.to_dict() or {}
+        raw = {**(product.to_dict() or {}), "id": product_id}
+        market = (country_code or "es").strip().lower()
+        if impact_campaign_price_quarantined(raw.get("campaignId"), product_id) or impact_offer_exclusion_reason(raw, market):
+            raise HTTPException(status_code=422, detail="This product does not have a verified price to watch")
+        source_currency = impact_offer_currency(raw) if raw.get("source") == "impact_api" else None
+        if source_currency and currency and currency.strip().upper() != source_currency:
+            raise HTTPException(status_code=422, detail="Alert currency must match the merchant offer")
         current = _price(raw)
         if current is None:
             raise HTTPException(status_code=422, detail="This product has no price to watch")
@@ -92,7 +105,7 @@ class PriceAlertService:
             "newPrice": current,
             "baselinePrice": current if existing is None else existing.to_dict().get("baselinePrice") or current,
             "targetPrice": target_price,
-            "currency": (currency or str(raw.get("currency") or "EUR")).upper()[:3],
+            "currency": (source_currency or currency or str(raw.get("currency") or "EUR")).upper()[:3],
             "countryCode": (country_code or "es").lower()[:8],
             "active": True,
             "triggered": False,

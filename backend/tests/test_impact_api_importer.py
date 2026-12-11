@@ -463,7 +463,7 @@ def test_mapping_uses_catalog_fields_and_ignores_placeholder_ratings():
     assert expired[1]["visibleToUsers"] is False
 
 
-def test_currency_code_wins_and_revel_prices_are_monthly():
+def test_currency_disagreement_and_missing_are_rejected_and_revel_remains_monthly():
     now = "2026-12-04T00:00:00+00:00"
     usd_item = _item(
         21,
@@ -483,10 +483,20 @@ def test_currency_code_wins_and_revel_prices_are_monthly():
         run_id="run-1",
         catalog_currency="EUR",
     )
-    assert mapped is not None
-    assert mapped[1]["currency"] == "USD"
-    assert mapped[1]["currencyCode"] == "USD"
-    assert mapped[1]["newPrice"] == 67.94
+    assert mapped is None
+
+    usd_item["Currency"] = "USD"
+    consistent = map_impact_item(
+        usd_item, market=_spain_market(), catalog_id="55",
+        now=now, run_id="run-1", catalog_currency="USD",
+    )
+    assert consistent[1]["currency"] == "USD"
+    assert consistent[1]["newPrice"] == 67.94
+    assert consistent[1]["priceCurrencySource"] == "impact_item"
+    assert map_impact_item(
+        usd_item, market=_spain_market(), catalog_id="55",
+        now=now, run_id="run-1", catalog_currency="EUR",
+    ) is None
 
     catalog_only = _item(22, Name="Cedar bat house")
     catalog_only.pop("Currency", None)
@@ -500,6 +510,7 @@ def test_currency_code_wins_and_revel_prices_are_monthly():
     )
     assert from_catalog is not None
     assert from_catalog[1]["currency"] == "USD"
+    assert from_catalog[1]["priceCurrencySource"] == "impact_catalog"
 
     missing = _item(23)
     missing.pop("Currency", None)
@@ -511,8 +522,7 @@ def test_currency_code_wins_and_revel_prices_are_monthly():
         run_id="run-1",
         catalog_currency="",
     )
-    assert no_code is not None
-    assert not no_code[1].get("currency")
+    assert no_code is None
 
     revel = map_impact_item(
         _item(24, Name="SEAT IBIZA", CampaignName="REVEL", CurrentPrice="304", OriginalPrice="368"),
@@ -2365,3 +2375,24 @@ def test_scheduled_prodirect_uses_exact_program_catalog_and_items_only():
     ]
     assert mock.calls[0][1].get("IrVersion") is None
     assert [params.get("IrVersion") for _, params in mock.calls[1:]] == ["12", "12"]
+
+
+
+def test_currency_quarantined_campaign_is_not_read_or_expired():
+    old_id = "impact_18359_54873175556437"
+    store = _Store()
+    old = {"source": "impact_api", "campaignId": "18359", "visibleToUsers": True,
+           "currency": "EUR", "newPrice": 29.99, "impactMissStreak": 1}
+    store.docs[("products", old_id)] = dict(old)
+    store.docs[("import_state", "impact_campaign_18359")] = {"ids": [old_id]}
+    api = _Api(
+        campaigns=[{"CampaignId": "18359", "CampaignName": "Big Bat Box",
+                    "ShippingRegions": ["SPAIN"], "AdvertiserId": "b"}],
+        catalogs=[{"Id": "77", "CampaignId": "18359", "Currency": "EUR"}],
+        items={"77": [_item(1, CampaignId="18359", CatalogItemId="54873175556437")]},
+    )
+    result = _run(api, store)
+    assert result["counts"]["imported"] == 0
+    assert result["counts"]["expired"] == 0
+    assert store.docs[("products", old_id)] == old
+    assert not any(path in {"/Catalogs", "/Catalogs/77/Items"} for path, _ in api.calls)

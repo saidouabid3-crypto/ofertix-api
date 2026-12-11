@@ -31,6 +31,7 @@ from importers.impact_prices import (
     PRICE_SCALE_MAJOR,
     decode_catalog_text,
     impact_amount,
+    impact_campaign_price_quarantined,
     price_discount,
 )
 from services.offer_comparison import canonical_gtin
@@ -684,6 +685,23 @@ def map_impact_item(
     catalog_item_id = clean_text(item.get("CatalogItemId"))
     if not campaign_id or not catalog_item_id:
         return None
+    if impact_campaign_price_quarantined(campaign_id):
+        return None
+    supplied_currencies = {
+        clean_text(item.get(key)).upper() for key in ("CurrencyCode", "Currency")
+        if clean_text(item.get(key))
+    }
+    if len(supplied_currencies) > 1 or any(
+        not _CURRENCY_CODE.fullmatch(code) for code in supplied_currencies
+    ):
+        return None
+    item_currency = next(iter(supplied_currencies), "")
+    feed_currency = resolve_currency(catalog_currency)
+    currency = item_currency or feed_currency
+    # Prefer a product's explicit listed currency. Bad or missing source
+    # currency is an unusable price, not a license to invent EUR.
+    if not currency or (item_currency and feed_currency and item_currency != feed_currency):
+        return None
     prodirect = _prodirect_feed(campaign_id, clean_text(catalog_id), market.country_code)
     if campaign_id == PRODIRECT_ES_CAMPAIGN and not prodirect:
         return None
@@ -793,15 +811,11 @@ def map_impact_item(
         if valid_until:
             draft["promoValidUntil"] = valid_until
 
-    currency = resolve_currency(
-        item.get("CurrencyCode"),
-        item.get("Currency"),
-        catalog_currency,
-    )
-    if currency:
-        draft["currency"] = currency
-        draft["catalogCurrency"] = clean_text(catalog_currency).upper()
-        draft["currencyCode"] = currency
+    draft["currency"] = currency
+    draft["currencyCode"] = currency
+    if feed_currency:
+        draft["catalogCurrency"] = feed_currency
+    draft["priceCurrencySource"] = "impact_item" if item_currency else "impact_catalog"
 
     product = _normalize_offline(draft)
     product["images"] = images
@@ -1441,6 +1455,10 @@ def run_impact_import(
             ):
                 for campaign in campaigns:
                     if not contract_is_active(campaign):
+                        continue
+                    if impact_campaign_price_quarantined(clean_text(campaign.get("CampaignId"))):
+                        # A paused feed is not an authoritative absence: skip
+                        # before creating any expiry index or review state.
                         continue
                     market = classify_campaign(campaign, settings)
                     if market is not None and clean_text(campaign.get("CampaignId")):

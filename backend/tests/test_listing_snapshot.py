@@ -515,7 +515,7 @@ def test_snapshot_read_is_under_three_seconds_and_the_scan_is_not():
     assert db.queries == 10
     assert db.reads == 3000
     window = listing.select_window(scanned)
-    db.saved[(listing.COLLECTION, listing.PAGE_DOC)] = {"items": window, "builtAt": listing._now(), "version": 1}
+    db.saved[(listing.COLLECTION, listing.PAGE_DOC)] = {"items": window, "builtAt": listing._now(), "version": listing.PRODUCT_SNAPSHOT_VERSION}
     listing._memory.clear()
     db.latency = 0.02
     db.gets = 0

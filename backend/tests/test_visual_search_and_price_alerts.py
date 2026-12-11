@@ -308,7 +308,7 @@ def test_checker_triggers_on_target_and_records_without_onesignal(monkeypatch):
     doc = _alert_doc("a1", targetPrice=80, currentPrice=99, baselinePrice=99)
     monkeypatch.setattr(service, "_fetch_active_alerts", lambda: [doc])
 
-    async def latest(product_id, fallback):
+    async def latest(product_id, fallback, *_market_and_currency):
         return 70
 
     recorded = {}
@@ -346,7 +346,7 @@ def test_checker_triggers_a_drop_when_no_target_is_set(monkeypatch):
     doc = _alert_doc("a2", currentPrice=99, baselinePrice=99)
     monkeypatch.setattr(service, "_fetch_active_alerts", lambda: [doc])
 
-    async def latest(product_id, fallback):
+    async def latest(product_id, fallback, *_market_and_currency):
         return 90
 
     async def write(**kwargs):
@@ -381,7 +381,7 @@ def test_checker_does_not_fire_when_price_is_still_above_target(monkeypatch):
     doc = _alert_doc("a3", targetPrice=50, currentPrice=99, baselinePrice=99)
     monkeypatch.setattr(service, "_fetch_active_alerts", lambda: [doc])
 
-    async def latest(product_id, fallback):
+    async def latest(product_id, fallback, *_market_and_currency):
         return 80
 
     monkeypatch.setattr(service, "_resolve_latest_price", latest)

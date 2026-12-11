@@ -184,6 +184,53 @@ def _was_converted(raw_price: float, corrected: float) -> bool:
     return raw_price > 0 and corrected > 0 and raw_price >= corrected * 50
 
 
+# This live campaign reported EUR 29.99 for merchant variant 54873175556437
+# although the merchant's exact US offer is USD 29.99. Quarantine prices
+# until the partner feed's currency and market provenance are reconciled.
+_UNVERIFIED_PRICE_CAMPAIGNS = {"18359"}
+IMPACT_OFFER_CURRENCY_FIELDS = (
+    "currency", "currencyCode", "currency_code", "catalogCurrency",
+    "catalog_currency", "normalizedCurrency", "priceCurrency",
+)
+_IMPACT_MARKET_CURRENCIES = {"es": "EUR", "us": "USD"}
+
+
+def impact_campaign_price_quarantined(campaign_id: Any, product_id: Any = "") -> bool:
+    campaign = str(campaign_id or "").strip()
+    identity = str(product_id or "").strip()
+    return campaign in _UNVERIFIED_PRICE_CAMPAIGNS or any(
+        identity.startswith(f"impact_{blocked}_") for blocked in _UNVERIFIED_PRICE_CAMPAIGNS
+    )
+
+
+def impact_offer_currency(item: dict[str, Any]) -> str | None:
+    """Return one explicitly declared, consistent currency, never a fallback market label."""
+    values = {
+        str(item[key]).strip().upper()
+        for key in IMPACT_OFFER_CURRENCY_FIELDS
+        if item.get(key) is not None and str(item[key]).strip()
+    }
+    if len(values) != 1:
+        return None
+    code = next(iter(values))
+    if not re.fullmatch(r"[A-Z]{3}", code):
+        return None
+    merchant = str(item.get("merchantDefaultCurrency") or "").strip().upper()
+    return code if not merchant or merchant == code else None
+
+
+def impact_offer_exclusion_reason(item: dict[str, Any], market: str) -> str | None:
+    if str(item.get("source") or "").strip().lower() != "impact_api":
+        return None
+    if impact_campaign_price_quarantined(item.get("campaignId"), item.get("id")):
+        return "merchant_currency_unverified"
+    code = impact_offer_currency(item)
+    if code is None:
+        return "missing_or_conflicting_offer_currency"
+    expected = _IMPACT_MARKET_CURRENCIES.get(str(market).strip().lower())
+    return "offer_currency_market_mismatch" if expected and code != expected else None
+
+
 def present_stored_catalog(raw: dict[str, Any]) -> dict[str, Any]:
     """Major-unit prices and decoded text for one stored or imported row.
 

@@ -6,6 +6,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from core.firebase import db
+from importers.impact_prices import (
+    impact_campaign_price_quarantined,
+    impact_offer_currency,
+    impact_offer_exclusion_reason,
+)
 from services import onesignal_service
 from services.push_notification_service import push_notification_service
 
@@ -151,7 +156,8 @@ class PriceAlertCheckerService:
             return {"status": "skipped"}
 
         # Resolve the latest price.
-        latest_price = await self._resolve_latest_price(product_id, stored_price)
+        market = str(data.get("countryCode") or data.get("country") or "").strip().lower()
+        latest_price = await self._resolve_latest_price(product_id, stored_price, market, currency)
 
         if latest_price is None:
             await asyncio.to_thread(
@@ -249,7 +255,7 @@ class PriceAlertCheckerService:
     # ── Price resolution ───────────────────────────────────────────────────────
 
     async def _resolve_latest_price(
-        self, product_id: str, fallback: float | None
+        self, product_id: str, fallback: float | None, market: str = "", currency: str = ""
     ) -> float | None:
         """
         Attempts to fetch the live price from the products collection.
@@ -257,15 +263,30 @@ class PriceAlertCheckerService:
         Strategy:
           1. Direct document lookup by product_id (fastest).
           2. Field query (products where id == product_id) if #1 misses.
-          3. Falls back to the price stored on the alert document.
+          3. Falls back only for legacy non-Impact alerts.
         """
+        if impact_campaign_price_quarantined(None, product_id):
+            return None
+
+        def offered(row: dict[str, Any]) -> tuple[bool, float | None]:
+            if str(row.get("source") or "").strip().lower() == "impact_api":
+                row = {**row, "id": product_id}
+                source_currency = impact_offer_currency(row)
+                if impact_offer_exclusion_reason(row, market) or (
+                    currency and source_currency != currency.strip().upper()
+                ):
+                    return False, None
+            return True, self._price_from_doc(row)
+
         # Strategy 1: document lookup.
         try:
             doc = await asyncio.to_thread(
                 db.collection("products").document(product_id).get
             )
             if doc.exists:
-                price = self._price_from_doc(doc.to_dict() or {})
+                eligible, price = offered(doc.to_dict() or {})
+                if not eligible:
+                    return None
                 if price is not None:
                     return price
         except Exception as exc:
@@ -282,14 +303,16 @@ class PriceAlertCheckerService:
                 )
             )
             if results:
-                price = self._price_from_doc(results[0].to_dict() or {})
+                eligible, price = offered(results[0].to_dict() or {})
+                if not eligible:
+                    return None
                 if price is not None:
                     return price
         except Exception as exc:
             logger.debug("Product field query failed for %s: %s", product_id, exc)
 
-        # Strategy 3: fall back to stored price on the alert.
-        return fallback
+        # A stale saved number is not an authoritative live Impact offer.
+        return None if product_id.startswith("impact_") else fallback
 
     @staticmethod
     def _price_from_doc(data: dict[str, Any]) -> float | None:

@@ -29,6 +29,7 @@ PAGE_DOC = "products_page"
 COUPON_DOC = "coupons_page"
 SEARCH_META = "search_meta"
 SEARCH_SHARD = "search_shard_{index}"
+PRODUCT_SNAPSHOT_VERSION = 2
 
 FRESH_SECONDS = 600
 STALE_SECONDS = 86400
@@ -50,6 +51,8 @@ PRODUCT_FIELDS = (
     "name", "title", "fullTitle", "description",
     "image", "mainImage", "imageUrl", "images",
     "newPrice", "oldPrice", "price", "discount", "currency", "currencyCode",
+    "currency_code", "catalogCurrency", "catalog_currency", "normalizedCurrency",
+    "priceCurrency", "merchantDefaultCurrency", "priceCurrencySource",
     "store", "source", "normalizedStore",
     "category", "categoryGroup", "categoryName", "categoryPath", "normalizedCategory",
     "categoryConfidence", "categoryReason",
@@ -304,6 +307,12 @@ def _items(data: dict[str, Any] | None) -> list[dict[str, Any]] | None:
     return [row for row in raw if isinstance(row, dict)]
 
 
+def _product_items(data: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+    if not data or data.get("version") != PRODUCT_SNAPSHOT_VERSION:
+        return None
+    return _items(data)
+
+
 def _doc_expired(data: dict[str, Any] | None) -> bool:
     if not isinstance(data, dict):
         return False
@@ -368,7 +377,7 @@ def product_page(client: Any) -> list[dict[str, Any]] | None:
     if cached is not None:
         return cached
     data = _read_doc(client, PAGE_DOC, "page_gets")
-    items = _items(data)
+    items = _product_items(data)
     if items is None:
         return None
     _memory.set_page(items)
@@ -379,7 +388,7 @@ def product_page(client: Any) -> list[dict[str, Any]] | None:
 
 def _reload_page(client: Any) -> None:
     data = _read_doc(client, PAGE_DOC, "page_gets")
-    items = _items(data)
+    items = _product_items(data)
     if items is not None:
         _memory.set_page(items)
         if _doc_expired(data):
@@ -425,7 +434,7 @@ def _reload_index(client: Any) -> None:
 
 def _load_shards(client: Any) -> list[dict[str, Any]] | None:
     meta = _read_doc(client, SEARCH_META, "shard_gets")
-    if meta is None:
+    if meta is None or meta.get("version") != PRODUCT_SNAPSHOT_VERSION:
         return None
     count = meta.get("shards")
     if not isinstance(count, int) or count < 0 or count > 40:
@@ -435,10 +444,8 @@ def _load_shards(client: Any) -> list[dict[str, Any]] | None:
     rows: list[dict[str, Any]] = []
     for index in range(count):
         doc = _read_doc(client, SEARCH_SHARD.format(index=index), "shard_gets")
-        if doc is None:
-            return None
-        items = doc.get("items")
-        if not isinstance(items, list):
+        items = _product_items(doc)
+        if items is None:
             return None
         rows.extend(item for item in items if isinstance(item, dict))
     return rows
@@ -539,7 +546,7 @@ def _store_snapshot(client: Any, window: list[dict[str, Any]], index_rows: list[
     built = _now()
     shards = pack_shards(index_rows)
     page = {
-        "version": 1,
+        "version": PRODUCT_SNAPSHOT_VERSION,
         "builtAt": built,
         "count": len(window),
         "sourceReads": source_reads,
@@ -550,11 +557,11 @@ def _store_snapshot(client: Any, window: list[dict[str, Any]], index_rows: list[
         page["count"] = len(page["items"])
     _write_doc(client, PAGE_DOC, page)
     for index, shard in enumerate(shards):
-        _write_doc(client, SEARCH_SHARD.format(index=index), {"version": 1, "builtAt": built, "items": shard})
+        _write_doc(client, SEARCH_SHARD.format(index=index), {"version": PRODUCT_SNAPSHOT_VERSION, "builtAt": built, "items": shard})
     _write_doc(
         client,
         SEARCH_META,
-        {"version": 1, "builtAt": built, "shards": len(shards), "count": len(index_rows)},
+        {"version": PRODUCT_SNAPSHOT_VERSION, "builtAt": built, "shards": len(shards), "count": len(index_rows)},
     )
 
 
@@ -919,7 +926,7 @@ def warm_in_background(client: Any) -> None:
             if _generation_is(gen):
                 return
             data = _read_doc(client, PAGE_DOC, "page_gets")
-            items = _items(data)
+            items = _product_items(data)
             if items is not None:
                 _memory.set_page(items)
             coupons = _items(_read_doc(client, COUPON_DOC, "coupon_gets"))
