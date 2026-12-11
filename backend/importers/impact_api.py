@@ -995,7 +995,7 @@ class ImpactClient:
                 delay = min(delay * 2, 8)
                 continue
             if response.status_code >= 400:
-                raise ImpactApiError(f"Impact API status {response.status_code} for {path}")
+                raise ImpactApiError(_impact_http_error(path, response))
             try:
                 payload = response.json()
             except ValueError:
@@ -1388,12 +1388,49 @@ def _exact_prodirect_program(client: ImpactClient) -> dict[str, Any]:
     return campaign
 
 
+def _impact_http_error(path: str, response: httpx.Response) -> str:
+    """Status and Impact's short message. Never the raw body or credentials."""
+    message = f"Impact API status {response.status_code} for {path}"
+    detail = ""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        parts = []
+        for key in ("Message", "message", "Error"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                parts.append(" ".join(value.split()))
+        detail = "; ".join(parts)[:160]
+    if detail:
+        message = f"{message}: {detail}"
+    return message
+
+
 def _exact_prodirect_catalog(client: ImpactClient) -> dict[str, Any]:
-    catalog = client.get_json(f"/Catalogs/{PRODIRECT_ES_CATALOG}", {"IrVersion": 12})
-    if (
-        clean_text(catalog.get("Id")) != PRODIRECT_ES_CATALOG
-        or clean_text(catalog.get("CampaignId")) != PRODIRECT_ES_CAMPAIGN
+    """Load catalog 39300 from the campaign list.
+
+    GET /Mediapartners/<AccountSID>/Catalogs/39300 returns HTTP 400 for this
+    id (Impact ticket 940695) with or without IrVersion=12. Support confirmed
+    the id. The list filtered by CampaignId is the request that already loads
+    the other partner feeds, and it returns the same catalog object.
+    """
+    catalog: dict[str, Any] | None = None
+    for _page, _payload, rows in client.iter_pages(
+        "/Catalogs",
+        "Catalogs",
+        {"CampaignId": PRODIRECT_ES_CAMPAIGN},
     ):
+        for row in rows:
+            if clean_text(row.get("Id")) == PRODIRECT_ES_CATALOG:
+                catalog = row
+                break
+        if catalog is not None:
+            break
+    if catalog is None:
+        raise ImpactApiError("ProDirect exact catalog ID was not in the partner catalog list")
+    if clean_text(catalog.get("CampaignId")) != PRODIRECT_ES_CAMPAIGN:
         raise ImpactApiError("ProDirect exact catalog ID or program does not match")
     if clean_text(catalog.get("Status")).casefold() not in {"", "active"}:
         raise ImpactApiError("The partner API does not report an active ProDirect catalog")
@@ -1547,7 +1584,6 @@ def run_impact_import(
                 item_pages = client.iter_pages(
                     f"/Catalogs/{quote(catalog_id, safe='')}/Items",
                     "Items",
-                    {"IrVersion": 12} if pd else None,
                     start_page=first_page,
                 )
                 for page, page_payload, items in item_pages:
