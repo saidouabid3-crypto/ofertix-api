@@ -219,8 +219,20 @@ def impact_offer_currency(item: dict[str, Any]) -> str | None:
     return code if not merchant or merchant == code else None
 
 
+def unavailable_stock(value: Any) -> bool:
+    """Only treat explicitly unavailable offer states as unavailable."""
+    if value is False:
+        return True
+    raw = str(value if value is not None else "").strip().lower()
+    raw = re.sub(r"^https?://(?:www\.)?schema\.org/", "", raw)
+    return re.sub(r"[^a-z0-9]", "", raw) in {
+        "outofstock", "oos", "unavailable", "soldout", "notinstock",
+        "discontinued", "false", "n", "no", "0",
+    }
+
+
 def impact_offer_exclusion_reason(item: dict[str, Any], market: str) -> str | None:
-    if str(item.get("source") or "").strip().lower() != "impact_api":
+    if str(item.get("source") or "").strip().lower() not in {"impact_api", "impact"}:
         return None
     if impact_campaign_price_quarantined(item.get("campaignId"), item.get("id")):
         return "merchant_currency_unverified"

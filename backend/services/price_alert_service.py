@@ -12,6 +12,7 @@ from importers.impact_prices import (
     impact_campaign_price_quarantined,
     impact_offer_currency,
     impact_offer_exclusion_reason,
+    unavailable_stock,
 )
 
 
@@ -79,9 +80,11 @@ class PriceAlertService:
             raise HTTPException(status_code=404, detail="Product not found")
         raw = {**(product.to_dict() or {}), "id": product_id}
         market = (country_code or "es").strip().lower()
-        if impact_campaign_price_quarantined(raw.get("campaignId"), product_id) or impact_offer_exclusion_reason(raw, market):
+        if (unavailable_stock(raw.get("stockAvailability"))
+                or impact_campaign_price_quarantined(raw.get("campaignId"), product_id)
+                or impact_offer_exclusion_reason(raw, market)):
             raise HTTPException(status_code=422, detail="This product does not have a verified price to watch")
-        source_currency = impact_offer_currency(raw) if raw.get("source") == "impact_api" else None
+        source_currency = impact_offer_currency(raw) if raw.get("source") in {"impact_api", "impact"} else None
         if source_currency and currency and currency.strip().upper() != source_currency:
             raise HTTPException(status_code=422, detail="Alert currency must match the merchant offer")
         current = _price(raw)

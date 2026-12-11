@@ -9,6 +9,7 @@ from importers.impact_prices import (
     impact_offer_currency,
     impact_offer_exclusion_reason,
     present_stored_catalog,
+    unavailable_stock,
 )
 from utils.market_filter import item_available_for_country, normalize_item_market_fields
 from utils.product_standard import normalize_product
@@ -72,7 +73,7 @@ def prepare_public_product(raw: dict[str, Any], market: str) -> dict[str, Any]:
         normalize_item_market_fields(presented, fallback_country=market),
         fallback_country=market,
     )
-    if str(source.get("source") or "").strip().lower() == "impact_api":
+    if str(source.get("source") or "").strip().lower() in {"impact_api", "impact"}:
         # The normalizer defaults unknown prices to EUR for old non-feed
         # records. Keep missing or conflicted Impact prices unknown.
         currency = impact_offer_currency(source)
@@ -99,6 +100,8 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
         return "publicVisible:false"
     if item.get("isExpired") is True:
         return "expired"
+    if unavailable_stock(item.get("stockAvailability")):
+        return "out_of_stock"
     issue = impact_offer_exclusion_reason(item, market)
     if issue:
         return issue

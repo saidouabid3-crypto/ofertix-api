@@ -11,6 +11,8 @@ from importers.impact_prices import (
     PRICE_SCALE_MAJOR,
     decode_catalog_text,
     impact_amount,
+    impact_campaign_price_quarantined,
+    unavailable_stock,
     price_discount,
 )
 from utils.product_normalizer import (
@@ -84,8 +86,15 @@ def build_impact_product(row: dict) -> dict | None:
 
     category_name = clean_text(row.get("Category Name"))
     category_path = clean_text(row.get("Category Path"))
-    currency = clean_text(row.get("Currency")) or "USD"
+    currency = clean_text(row.get("Currency")).upper()
     stock = clean_text(row.get("Stock Availability"))
+
+    if (
+        impact_campaign_price_quarantined(program_id)
+        or not re.fullmatch(r"[A-Z]{3}", currency)
+        or unavailable_stock(row.get("Stock Availability"))
+    ):
+        return None
 
     if not full_title or not image.startswith("http") or not affiliate_url.startswith("http") or new_price <= 0:
         return None
@@ -124,7 +133,7 @@ def build_impact_product(row: dict) -> dict | None:
         "pickupOnly": False,
 
         "language": clean_text(row.get("Language Locale")) or "en",
-        "stockAvailability": stock or "InStock",
+        "stockAvailability": stock or "Unknown",
         "minimumDiscount": 5,
         "priceAccuracy": "estimated",
         "priceSource": "impact_feed",

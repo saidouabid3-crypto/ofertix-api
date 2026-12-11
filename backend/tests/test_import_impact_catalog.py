@@ -132,8 +132,17 @@ def test_imported_affiliate_product_is_not_assumed_to_ship_to_spain():
 
 
 def test_feed_that_names_spain_stays_available_there():
-    _, product, _ = build_impact_product(_row(**{"Ships To": "ES"}))
+    _, product, _ = build_impact_product(_row(Currency="EUR", **{"Ships To": "ES"}))
     prepared = prepare_public_product(product, "es")
 
     assert product["shipsTo"] == ["es"]
     assert is_usable_public_product(prepared, "es") is True
+
+
+def test_catalog_sheet_rejects_conflicting_currency_and_keeps_unknown_stock_unknown():
+    assert build_impact_product(_row(Currency="EUR", **{"Price Currency": "USD"}))[2] == "missing_currency"
+    assert build_impact_product(_row(Currency="USD/EUR"))[2] == "missing_currency"
+    assert build_impact_product(_row(**{"Stock Availability": "https://schema.org/OutOfStock"}))[2] == "out_of_stock"
+    assert build_impact_product(_row(**{"Program Id": "18359"}))[2] == "merchant_currency_unverified"
+    _, offer, _ = build_impact_product(_row(**{"Stock Availability": "N/A"}))
+    assert offer["availabilityStatus"] == "unknown"

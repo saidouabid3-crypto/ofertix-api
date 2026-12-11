@@ -28,6 +28,7 @@ import httpx
 
 from core.market_config import SUPPORTED_MARKETS
 from importers.impact_prices import (
+    unavailable_stock,
     PRICE_SCALE_MAJOR,
     decode_catalog_text,
     impact_amount,
@@ -574,11 +575,6 @@ def _decision(
     )
 
 
-def _out_of_stock(value: Any) -> bool:
-    raw = re.sub(r"[^a-z]", "", str(value or "").lower())
-    return raw in {"outofstock", "oos", "unavailable", "soldout"}
-
-
 def _description(item: dict[str, Any], title: str) -> str:
     text = decode_catalog_text(item.get("Description"))
     if text:
@@ -678,7 +674,7 @@ def map_impact_item(
     feed_updated_at: str = "",
     catalog_currency: str = "",
 ) -> tuple[str, dict[str, Any]] | None:
-    if _out_of_stock(item.get("StockAvailability")):
+    if unavailable_stock(item.get("StockAvailability")):
         return None
 
     campaign_id = clean_text(item.get("CampaignId"))

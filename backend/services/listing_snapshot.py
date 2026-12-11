@@ -29,7 +29,7 @@ PAGE_DOC = "products_page"
 COUPON_DOC = "coupons_page"
 SEARCH_META = "search_meta"
 SEARCH_SHARD = "search_shard_{index}"
-PRODUCT_SNAPSHOT_VERSION = 3
+PRODUCT_SNAPSHOT_VERSION = 4
 
 FRESH_SECONDS = 600
 STALE_SECONDS = 86400
@@ -57,7 +57,7 @@ PRODUCT_FIELDS = (
     "category", "categoryGroup", "categoryName", "categoryPath", "normalizedCategory",
     "categoryConfidence", "categoryReason",
     "status", "visibleToUsers", "isExpired", "active", "isActive", "publicVisible",
-    "countryCode", "country_code", "country", "availableCountries", "available_countries",
+    "stockAvailability", "countryCode", "country_code", "country", "availableCountries", "available_countries",
     "shipsTo", "ships_to", "isExplicitlyGlobal", "sellerCountryCode", "seller_country_code",
     "pickupOnly", "pickup_only",
     "affiliateUrl", "productUrl", "mobileAffiliateUrl",

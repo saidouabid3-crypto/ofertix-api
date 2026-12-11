@@ -10,6 +10,7 @@ from importers.impact_prices import (
     impact_campaign_price_quarantined,
     impact_offer_currency,
     impact_offer_exclusion_reason,
+    unavailable_stock,
 )
 from services import onesignal_service
 from services.push_notification_service import push_notification_service
@@ -270,7 +271,9 @@ class PriceAlertCheckerService:
             return None
 
         def offered(row: dict[str, Any]) -> tuple[bool, float | None]:
-            if str(row.get("source") or "").strip().lower() == "impact_api":
+            if unavailable_stock(row.get("stockAvailability")):
+                return False, None
+            if str(row.get("source") or "").strip().lower() in {"impact_api", "impact"}:
                 row = {**row, "id": product_id}
                 source_currency = impact_offer_currency(row)
                 if impact_offer_exclusion_reason(row, market) or (

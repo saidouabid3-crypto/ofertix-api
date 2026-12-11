@@ -21,25 +21,18 @@ SUPPORTED_TEXT_SUFFIXES = {".csv", ".tsv", ".txt"}
 SUPPORTED_EXCEL_SUFFIXES = {".xlsx", ".xls"}
 SUPPORTED_SUFFIXES = SUPPORTED_TEXT_SUFFIXES | SUPPORTED_EXCEL_SUFFIXES
 CSV_ENCODINGS = ("utf-8-sig", "utf-16", "latin-1")
-UNAVAILABLE_STOCK = {
-    "outofstock",
-    "out of stock",
-    "soldout",
-    "sold out",
-    "unavailable",
-    "discontinued",
-    "false",
-    "0",
-}
-
 try:
     from core.elite_categories import classify_elite_category, map_to_elite_category
-    from importers.impact_prices import PRICE_SCALE_MAJOR, impact_amount, price_discount
+    from importers.impact_prices import (
+        PRICE_SCALE_MAJOR, impact_amount, impact_campaign_price_quarantined, price_discount, unavailable_stock,
+    )
     from utils.product_standard import product_fingerprint, score_product
 except ModuleNotFoundError:
     sys.path.insert(0, str(BASE_DIR))
     from core.elite_categories import classify_elite_category, map_to_elite_category
-    from importers.impact_prices import PRICE_SCALE_MAJOR, impact_amount, price_discount
+    from importers.impact_prices import (
+        PRICE_SCALE_MAJOR, impact_amount, impact_campaign_price_quarantined, price_discount, unavailable_stock,
+    )
     from utils.product_standard import product_fingerprint, score_product
 
 
@@ -92,10 +85,7 @@ def normalize_int(value: Any) -> int | None:
 
 def normalize_currency(value: Any) -> str:
     currency = clean_text(value).upper()
-    if not currency:
-        return ""
-    currency = re.sub(r"[^A-Z]", "", currency)
-    return currency[:3]
+    return currency if re.fullmatch(r"[A-Z]{3}", currency) else ""
 
 
 def first_present(row: dict[str, Any], *names: str) -> str:
@@ -143,18 +133,14 @@ def short_name(title: str) -> str:
 
 
 def stock_is_available(value: Any) -> bool:
-    stock = clean_text(value).lower().replace("_", " ")
-    compact = stock.replace(" ", "")
-    if not stock:
-        return True
-    return stock not in UNAVAILABLE_STOCK and compact not in UNAVAILABLE_STOCK
+    return not unavailable_stock(value)
 
 
 def availability_status(value: Any) -> str:
-    stock = clean_text(value)
-    if not stock:
-        return "unknown"
-    return "in_stock" if stock_is_available(stock) else "out_of_stock"
+    if unavailable_stock(value):
+        return "out_of_stock"
+    raw = re.sub(r"[^a-z]", "", clean_text(value).lower())
+    return "in_stock" if raw in {"instock", "available", "true", "yes", "y"} else "unknown"
 
 
 def stable_impact_doc_id(program_id: str, source_id: str, affiliate_url: str = "") -> str:
@@ -385,7 +371,8 @@ def build_impact_product(row: dict[str, Any]) -> tuple[str | None, dict[str, Any
         current_price = impact_amount(current_price, program_id, catalog_id)
     if original_price is not None:
         original_price = impact_amount(original_price, program_id, catalog_id)
-    currency = normalize_currency(first_present(row, "Currency", "Price Currency"))
+    declared_currencies = {clean_text(row.get(key)).upper() for key in ("Currency", "Price Currency") if clean_text(row.get(key))}
+    currency = normalize_currency(next(iter(declared_currencies))) if len(declared_currencies) == 1 else ""
     stock = first_present(row, "Stock Availability", "Availability")
 
     if not (source_id or (program_id and affiliate_url)):
@@ -398,6 +385,8 @@ def build_impact_product(row: dict[str, Any]) -> tuple[str | None, dict[str, Any
         return None, None, "missing_image"
     if current_price is None:
         return None, None, "missing_or_invalid_current_price"
+    if impact_campaign_price_quarantined(program_id):
+        return None, None, "merchant_currency_unverified"
     if not currency:
         return None, None, "missing_currency"
     if not stock_is_available(stock):

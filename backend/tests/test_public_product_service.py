@@ -132,7 +132,7 @@ def test_shipping_only_and_pickup_only_cases_keep_their_destinations_through_sna
     from services.listing_snapshot import slim_product
 
     raw = _active_global_product()
-    raw.update(availableCountries=[], shipsTo="usa, invalid")
+    raw.update(availableCountries=[], shipsTo="usa, invalid", currency="USD")
     lightweight = slim_product(raw)
     assert is_usable_public_product(prepare_public_product(lightweight, "us"), "us")
     assert not is_usable_public_product(prepare_public_product(lightweight, "es"), "es")
@@ -146,3 +146,18 @@ def test_active_label_cannot_override_trust_or_explicit_public_visibility():
     for props in ({"trustStatus": "quarantined"}, {"publicVisible": False}):
         item = prepare_public_product({**raw, **props}, "es")
         assert not is_usable_public_product(item, "es")
+
+
+def test_unavailable_offer_is_hidden_even_after_snapshot_compaction():
+    from services.listing_snapshot import slim_product
+    from services.public_product_service import public_product_exclusion_reason
+
+    sample = _active_global_product()
+    for stock in ("Sold out", "https://schema.org/OutOfStock", False, 0, "N"):
+        raw = {**sample, "stockAvailability": stock}
+        for source in (raw, slim_product(raw)):
+            prepared = prepare_public_product(source, "es")
+            assert public_product_exclusion_reason(prepared, "es") == "out_of_stock"
+
+    raw = {**sample, "stockAvailability": "Unknown"}
+    assert is_usable_public_product(prepare_public_product(slim_product(raw), "es"), "es")
