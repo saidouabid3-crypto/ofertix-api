@@ -1,15 +1,20 @@
-import io
+import asyncio
+
+from cloudinary.exceptions import Error as CloudinaryError
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 
-from core.auth import optional_user, require_active_user, require_user
+from pydantic import ValidationError
+
+from core.auth import optional_user, require_active_user
 from core.public_rate_limit import enforce_public_rate_limit
 from schemas.smart_reel_schema import (
     SmartReelCommentCreate,
     SmartReelCommentOut,
     SmartReelCreate,
     SmartReelFeedResponse,
+    SmartReelFields,
     SmartReelMessageCreate,
     SmartReelMessageOut,
     SmartReelOut,
@@ -24,20 +29,18 @@ router = APIRouter(prefix='/smart-reels', tags=['Smart Reels'])
 _VIDEO_MAX_BYTES = 80 * 1024 * 1024
 
 
-async def _read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
+async def _validate_upload_size(upload: UploadFile, max_bytes: int) -> None:
     total = 0
-    chunks: list[bytes] = []
     while True:
         chunk = await upload.read(1024 * 1024)
         if not chunk:
             break
         total += len(chunk)
         if total > max_bytes:
-            raise HTTPException(status_code=413, detail='Video must be under 80 MB')
-        chunks.append(chunk)
+            raise HTTPException(status_code=413, detail='Video exceeds the 80 MiB limit')
     if total == 0:
         raise HTTPException(status_code=400, detail='Empty video upload')
-    return b''.join(chunks)
+    await upload.seek(0)
 
 
 @router.get('/feed', response_model=SmartReelFeedResponse)
@@ -80,25 +83,40 @@ async def upload_smart_reel(
     if not video.content_type or not video.content_type.startswith('video/'):
         raise HTTPException(status_code=400, detail='Only video files are allowed')
 
-    video.file = io.BytesIO(await _read_upload_limited(video, _VIDEO_MAX_BYTES))
-    upload_result = cloudinary_upload_service.upload_reel_video(video)
+    # Validate metadata before contacting media storage. The original
+    # SpooledTemporaryFile is streamed in chunks rather than buffered twice.
+    try:
+        fields = SmartReelFields(
+            title=title,
+            description=description,
+            store=store,
+            current_price=current_price,
+            old_price=old_price,
+            currency=currency,
+            # Some Android clients send blank optional multipart fields rather
+            # than omitting them. An empty field is not an invalid HTTP URL.
+            affiliate_url=(affiliate_url or '').strip() or None,
+            product_id=(product_id or '').strip() or None,
+        )
+    except ValidationError:
+        raise HTTPException(status_code=422, detail='Invalid reel details') from None
+    await _validate_upload_size(video, _VIDEO_MAX_BYTES)
+
+    try:
+        upload_result = await asyncio.to_thread(cloudinary_upload_service.upload_reel_video, video)
+    except CloudinaryError:
+        # Never pass provider errors (which may contain account names or URLs)
+        # directly to the mobile app.
+        raise HTTPException(status_code=502, detail='Video storage rejected the upload') from None
     video_url = upload_result.get('secure_url')
-
     if not video_url:
-        raise HTTPException(status_code=500, detail='Video upload failed')
+        raise HTTPException(status_code=502, detail='Video storage returned no URL')
 
-    payload = SmartReelCreate(
-        title=title,
-        description=description,
-        store=store,
-        current_price=current_price,
-        old_price=old_price,
-        currency=currency,
-        video_url=video_url,
-        affiliate_url=affiliate_url,
-        product_id=product_id,
-    )
-    return smart_reel_service.create_reel(payload, current_user=current_user)
+    try:
+        payload = SmartReelCreate(**fields.model_dump(), video_url=video_url)
+    except ValidationError:
+        raise HTTPException(status_code=502, detail='Video storage returned an invalid URL') from None
+    return await asyncio.to_thread(smart_reel_service.create_reel, payload, current_user=current_user)
 
 
 @router.patch('/{reel_id}', response_model=SmartReelOut)
