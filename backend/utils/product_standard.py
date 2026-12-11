@@ -8,6 +8,7 @@ from typing import Any
 from core.elite_categories import ELITE_CATEGORIES, classify_elite_category
 from core.image_validator import filter_valid_images_sync
 from utils.price_period import price_period_fields
+from services.product_trust_service import impact_reference_confidence, is_impact_catalog_reference
 
 KITCHEN_POSITIVE = {
     'kitchen', 'cookware', 'pan', 'pot', 'knife', 'spoon', 'fork', 'plate', 'cup', 'mug',
@@ -232,5 +233,11 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
         'fingerprint': _text(item.get('fingerprint')) or product_fingerprint({'store': item.get('store'), 'name': name, 'newPrice': price}),
         'updatedAt': item.get('updatedAt') or datetime.now(timezone.utc).isoformat(),
     })
+    if is_impact_catalog_reference(item):
+        normalized['priceConfidence'] = (
+            impact_reference_confidence(item.get('priceConfidence')) if price > 0 else 'missing'
+        )
+        normalized['priceAccuracy'] = 'estimated'
+        normalized['finalPriceInStore'] = True
     normalized.update(price_period_fields({**item, **normalized}))
     return normalized

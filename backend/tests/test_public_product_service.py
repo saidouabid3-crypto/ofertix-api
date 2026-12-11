@@ -161,3 +161,23 @@ def test_unavailable_offer_is_hidden_even_after_snapshot_compaction():
 
     raw = {**sample, "stockAvailability": "Unknown"}
     assert is_usable_public_product(prepare_public_product(slim_product(raw), "es"), "es")
+
+
+def test_unqualified_ezy_travel_kit_is_held_without_blocking_other_flextail_skus():
+    from services.listing_snapshot import slim_product
+    from services.public_product_service import public_product_exclusion_reason
+
+    raw = {
+        **_active_global_product(),
+        "id": "impact_47696_10025764192503", "campaignId": "47696",
+        "source": "impact_api", "name": "EZY TRAVEL KIT", "currency": "USD",
+        "newPrice": 29.99, "priceConfidence": "confirmed",
+        "priceAccuracy": "catalog", "finalPriceInStore": False,
+    }
+    product = prepare_public_product(slim_product(raw), "us")
+    assert product["priceConfidence"] == "approximate"
+    assert product["priceAccuracy"] == "estimated"
+    assert product["finalPriceInStore"] is True
+    assert public_product_exclusion_reason(product, "us") == "merchant_variant_unverified"
+    other = {**raw, "id": "impact_47696_another_offer", "name": "Other item"}
+    assert is_usable_public_product(prepare_public_product(slim_product(other), "us"), "us")

@@ -188,6 +188,10 @@ def _was_converted(raw_price: float, corrected: float) -> bool:
 # although the merchant's exact US offer is USD 29.99. Quarantine prices
 # until the partner feed's currency and market provenance are reconciled.
 _UNVERIFIED_PRICE_CAMPAIGNS = {"18359"}
+# Product page defaults to the whole FLEXTAIL kit at USD 118.99 while
+# the feed's USD 29.99 row names the whole kit and links to no exact variant.
+# Hold this ID until the merchant feed identifies the package it prices.
+_UNVERIFIED_PRICE_PRODUCTS = {"impact_47696_10025764192503"}
 IMPACT_OFFER_CURRENCY_FIELDS = (
     "currency", "currencyCode", "currency_code", "catalogCurrency",
     "catalog_currency", "normalizedCurrency", "priceCurrency",
@@ -196,9 +200,10 @@ _IMPACT_MARKET_CURRENCIES = {"es": "EUR", "us": "USD"}
 
 
 def impact_campaign_price_quarantined(campaign_id: Any, product_id: Any = "") -> bool:
+    """Gate the price for a conflicting campaign or a specific ambiguous item."""
     campaign = str(campaign_id or "").strip()
     identity = str(product_id or "").strip()
-    return campaign in _UNVERIFIED_PRICE_CAMPAIGNS or any(
+    return identity in _UNVERIFIED_PRICE_PRODUCTS or campaign in _UNVERIFIED_PRICE_CAMPAIGNS or any(
         identity.startswith(f"impact_{blocked}_") for blocked in _UNVERIFIED_PRICE_CAMPAIGNS
     )
 
@@ -234,6 +239,8 @@ def unavailable_stock(value: Any) -> bool:
 def impact_offer_exclusion_reason(item: dict[str, Any], market: str) -> str | None:
     if str(item.get("source") or "").strip().lower() not in {"impact_api", "impact"}:
         return None
+    if str(item.get("id") or "").strip() in _UNVERIFIED_PRICE_PRODUCTS:
+        return "merchant_variant_unverified"
     if impact_campaign_price_quarantined(item.get("campaignId"), item.get("id")):
         return "merchant_currency_unverified"
     code = impact_offer_currency(item)

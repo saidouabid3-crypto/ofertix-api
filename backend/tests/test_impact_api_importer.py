@@ -2415,3 +2415,22 @@ def test_worldwide_campaign_spain_feed_cannot_escape_spain():
     assert item_available_for_country(offer, "es")
     assert not item_available_for_country(offer, "fr")
     assert not item_available_for_country(offer, "us")
+
+
+def test_variant_quarantine_does_not_skip_the_rest_of_flextail_catalog():
+    known = "10025764192503"
+    api = _Api(
+        campaigns=[{"CampaignId": "47696", "CampaignName": "FLEXTAIL",
+                    "ShippingRegions": ["UNITED_STATES"]}],
+        catalogs=[{"Id": "55", "CampaignId": "47696", "Currency": "USD",
+                   "ServiceAreas": ["UNITED_STATES"]}],
+        items={"55": [
+            _item(1, CampaignId="47696", CatalogItemId=known, Currency="USD"),
+            _item(2, CampaignId="47696", CatalogItemId="other", Currency="USD"),
+        ]},
+    )
+    store = _Store()
+    result = _run(api, store, settings=_settings(target_country="us"))
+    assert result["counts"]["imported"] == 1
+    assert "impact_47696_" + known not in _products(store)
+    assert _products(store)["impact_47696_other"]["priceConfidence"] == "approximate"

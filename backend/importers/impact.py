@@ -90,7 +90,7 @@ def build_impact_product(row: dict) -> dict | None:
     stock = clean_text(row.get("Stock Availability"))
 
     if (
-        impact_campaign_price_quarantined(program_id)
+        impact_campaign_price_quarantined(program_id, f"impact_{program_id}_{sku}")
         or not re.fullmatch(r"[A-Z]{3}", currency)
         or unavailable_stock(row.get("Stock Availability"))
     ):

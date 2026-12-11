@@ -172,6 +172,18 @@ def analyze_link_health(product: dict) -> Dict[str, Any]:
 
 # ─── price confidence ─────────────────────────────────────────────────────────
 
+def is_impact_catalog_reference(product: dict) -> bool:
+    """An Impact listing is feed evidence, not an exact merchant price check."""
+    source = str(product.get('source') or '').strip().lower()
+    price_source = str(product.get('priceSource') or '').strip().lower()
+    return source in {'impact', 'impact_api'} or price_source.startswith('impact_')
+
+
+def impact_reference_confidence(value: Any) -> str:
+    confidence = str(value or '').strip().lower()
+    return confidence if confidence in {'missing', 'needs_review', 'low'} else 'approximate'
+
+
 def analyze_price_confidence(product: dict) -> str:
     price_raw = None
     for f in _PRICE_FIELDS:
@@ -200,6 +212,9 @@ def analyze_price_confidence(product: dict) -> str:
             discount = (old_price - price) / old_price * 100
             if discount > 95:
                 return 'needs_review'
+
+    if is_impact_catalog_reference(product):
+        return 'approximate'
 
     # Clean invalid currency values like 'global', 'unknown', etc.
     currency = _clean_currency(_first_str(product, _CURRENCY_FIELDS))

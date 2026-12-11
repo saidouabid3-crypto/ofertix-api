@@ -228,3 +228,15 @@ def test_route_does_not_leak_hidden_product_details(monkeypatch):
     assert exc.value.status_code == 404
     assert exc.value.detail == "Product not found"
     assert "hidden-secret" not in str(exc.value.detail)
+
+
+def test_an_affiliate_catalog_currency_does_not_confirm_a_merchant_price():
+    from services.product_trust_service import analyze_price_confidence
+
+    raw = _product(source="impact_api", priceSource="impact_catalog_api",
+                   priceAccuracy="catalog", priceConfidence="confirmed")
+    result = analyze_deal_verdict(raw)
+    assert analyze_price_confidence(raw) == "approximate"
+    assert result["signals"]["priceConfidence"] == "approximate"
+    assert result["signals"]["finalPriceInStore"] is True
+    assert result["verdict"] != "buy_now"

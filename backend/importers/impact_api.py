@@ -681,7 +681,7 @@ def map_impact_item(
     catalog_item_id = clean_text(item.get("CatalogItemId"))
     if not campaign_id or not catalog_item_id:
         return None
-    if impact_campaign_price_quarantined(campaign_id):
+    if impact_campaign_price_quarantined(campaign_id, impact_doc_id(campaign_id, catalog_item_id)):
         return None
     supplied_currencies = {
         clean_text(item.get(key)).upper() for key in ("CurrencyCode", "Currency")

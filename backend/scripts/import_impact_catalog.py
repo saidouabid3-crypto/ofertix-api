@@ -385,7 +385,7 @@ def build_impact_product(row: dict[str, Any]) -> tuple[str | None, dict[str, Any
         return None, None, "missing_image"
     if current_price is None:
         return None, None, "missing_or_invalid_current_price"
-    if impact_campaign_price_quarantined(program_id):
+    if impact_campaign_price_quarantined(program_id, stable_impact_doc_id(program_id, source_id, affiliate_url)):
         return None, None, "merchant_currency_unverified"
     if not currency:
         return None, None, "missing_currency"
