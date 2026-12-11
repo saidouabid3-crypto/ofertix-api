@@ -13,8 +13,10 @@ from fastapi.testclient import TestClient
 
 from importers.impact_api import (
     ImpactApiError,
+    ImpactClient,
     ImpactSettings,
     MarketDecision,
+    _public_error,
     choose_catalogs,
     classify_campaign,
     contract_is_active,
@@ -2371,10 +2373,70 @@ def test_scheduled_prodirect_uses_exact_program_catalog_and_items_only():
     assert result["counts"]["expired"] == 0
     assert result["counts"]["coupons"] == 0
     assert [path for path, _params in mock.calls] == [
-        "/Campaigns/27940", "/Catalogs/39300", "/Catalogs/39300/Items",
+        "/Campaigns/27940", "/Catalogs", "/Catalogs/39300/Items",
     ]
-    assert mock.calls[0][1].get("IrVersion") is None
-    assert [params.get("IrVersion") for _, params in mock.calls[1:]] == ["12", "12"]
+    listed = mock.calls[1][1]
+    assert listed.get("CampaignId") == "27940"
+    assert listed.get("Page") == "1"
+    assert "IrVersion" not in listed
+    assert all("IrVersion" not in params for _path, params in mock.calls)
+    assert not any(path == "/Catalogs/39300" for path, _params in mock.calls)
+
+
+def test_scheduled_prodirect_ignores_a_second_catalog_from_the_same_program():
+    from urllib.parse import quote
+
+    target = "https://www.prodirectsport.es/products/example-academy?variant=51570311856341"
+    item = _item(
+        1, CampaignId="27940", CampaignName="ProDirect Sport ES", CatalogId="39300",
+        CatalogItemId="Exact-1", ImageUrl="https://cdn.shopify.com/s/files/1/0781/2900/4760/files/asset.png",
+        AdditionalImageUrls=[], Url="https://prodirectsportes.pxf.io/c/example?u=" + quote(target, safe=""),
+        StockAvailability="Y", Currency="EUR", CurrentPrice="32.00", Gtin="197593721396", Size="38",
+    )
+    other = _item(2, CampaignId="27940", CatalogId="39301", CatalogItemId="Other-1", Currency="USD")
+    mock = _Api(
+        campaigns=[{"CampaignId":"27940","ContractStatus":"Active"}],
+        catalogs=[
+            {"Id":"39301","CampaignId":"27940","Currency":"USD","ServiceAreas":["US"],"Status":"ACTIVE"},
+            {"Id":"39300","CampaignId":"27940","Currency":"EUR","ServiceAreas":["ES"],"Status":"ACTIVE"},
+        ],
+        items={"39300":[item], "39301":[other]},
+    )
+    store = _Store()
+    result = _run(mock, store, only_prodirect=True)
+    assert result["counts"]["imported"] == 1
+    assert list(_products(store)) == ["impact_27940_Exact-1"]
+    assert not any(path == "/Catalogs/39301/Items" for path, _params in mock.calls)
+    assert not any(path == "/Catalogs/39300" for path, _params in mock.calls)
+
+
+def test_scheduled_prodirect_does_not_substitute_another_catalog_id():
+    mock = _Api(
+        campaigns=[{"CampaignId":"27940","ContractStatus":"Active"}],
+        catalogs=[{"Id":"39301","CampaignId":"27940","Currency":"EUR","ServiceAreas":["ES"],"Status":"ACTIVE"}],
+        items={"39301":[_item(1, CampaignId="27940", CatalogId="39301")]},
+    )
+    with pytest.raises(ImpactApiError, match="not in the partner catalog list"):
+        _run(mock, _Store(), only_prodirect=True)
+    assert [path for path, _params in mock.calls] == ["/Campaigns/27940", "/Catalogs"]
+
+
+def test_impact_http_error_reports_the_message_without_credentials():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"Message": f"catalog 39300 refused token {TOKEN} sid {SID}"},
+        )
+
+    settings = _settings()
+    with ImpactClient(settings, transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ImpactApiError) as caught:
+            client.get_json("/Catalogs/39300")
+    text = _public_error(caught.value, settings)
+    assert text.startswith("ImpactApiError: Impact API status 400 for /Catalogs/39300: catalog 39300 refused")
+    assert TOKEN not in text
+    assert SID not in text
+    assert "[redacted]" in text
 
 
 
