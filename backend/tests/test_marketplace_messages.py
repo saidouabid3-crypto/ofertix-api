@@ -403,3 +403,71 @@ def test_delete_for_me_route_requires_auth():
     assert delete_route is not None, 'delete-for-me route missing'
     deps = {d.call for d in delete_route.dependant.dependencies}
     assert require_active_user in deps
+
+
+def test_community_rules_acceptance_is_current_and_account_scoped(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routes import account
+    from services import contribution_policy as policy
+
+    db = _Db()
+    monkeypatch.setattr(policy.firebase, 'db', db)
+    app = FastAPI()
+    app.include_router(account.router)
+    actor = {'uid': 'alice'}
+    path = '/api/account/community-acceptance'
+    with TestClient(app) as client:
+        assert client.get(path).status_code == 401
+        app.dependency_overrides[require_active_user] = lambda: actor
+        assert client.get(path).json()['accepted'] is False
+        assert client.post(path, json={'version': 'old'}).status_code == 409
+        assert client.post(path, json={'version': policy.VERSION, 'uid': 'bob'}).status_code == 422
+        accepted = client.post(path, json={'version': policy.VERSION}).json()
+        assert accepted['accepted'] is True
+        assert accepted['acceptedAt']
+        assert client.post(path, json={'version': policy.VERSION}).json() == accepted
+        assert client.get(path).json() == accepted
+        actor['uid'] = 'bob'
+        assert client.get(path).json()['accepted'] is False
+        actor['uid'] = 'alice'
+        monkeypatch.setattr(policy, 'VERSION', 'new')
+        assert client.get(path).json()['accepted'] is False
+
+
+def test_android_reel_submission_after_explicit_rules_acceptance(monkeypatch):
+    from fastapi.testclient import TestClient
+    from main import app
+    from routes import smart_reels
+    from services import contribution_policy as policy
+
+    storage = _Db()
+    actor = {'uid': 'reel-user'}
+    uploaded = []
+    monkeypatch.setattr(policy.firebase, 'db', storage)
+    monkeypatch.setitem(app.dependency_overrides, require_active_user, lambda: actor)
+
+    def upload(video):
+        uploaded.append(video.filename)
+        return {'secure_url': 'https://res.cloudinary.com/fixture/video/upload/clip.mp4'}
+
+    def create(payload, current_user):
+        assert current_user == actor
+        return {'id': 'reel-fixture', 'title': payload.title, 'store': payload.store,
+                'current_price': payload.current_price, 'video_mp4_url': str(payload.video_url),
+                'thumbnail_url': '', 'status': 'pending', 'created_at': '2026-12-11T00:00:00Z'}
+
+    monkeypatch.setattr(smart_reels.cloudinary_upload_service, 'upload_reel_video', upload)
+    monkeypatch.setattr(smart_reels.smart_reel_service, 'create_reel', create)
+    endpoint = '/api/account/community-acceptance'
+    with TestClient(app) as client:
+        initial = client.get(endpoint)
+        assert initial.status_code == 200 and initial.json()['data']['accepted'] is False
+        assert uploaded == []
+        accept = client.post(endpoint, json={'version': initial.json()['data']['version']})
+        assert accept.status_code == 200 and accept.json()['data']['accepted'] is True
+        receipt = client.post('/smart-reels/upload',
+                              files={'video': ('clip.mp4', b'fixture', 'video/mp4')},
+                              data={'title': 'Reel fixture', 'store': 'Alvenook', 'current_price': '10'})
+        assert receipt.status_code == 200 and receipt.json()['data']['status'] == 'pending'
+        assert uploaded == ['clip.mp4']
