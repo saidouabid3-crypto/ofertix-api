@@ -4,26 +4,25 @@ from typing import List, Optional
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
 
-class SmartReelCreate(BaseModel):
+class SmartReelFields(BaseModel):
     title: str = Field(..., min_length=3, max_length=120)
     description: Optional[str] = Field(default='', max_length=300)
     store: str = Field(..., min_length=2, max_length=80)
-    current_price: float = Field(..., gt=0)
-    old_price: Optional[float] = Field(default=None, gt=0)
+    current_price: float = Field(..., gt=0, allow_inf_nan=False)
+    old_price: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     currency: str = Field(default='EUR', min_length=3, max_length=3)
-    video_url: HttpUrl
     affiliate_url: Optional[HttpUrl] = None
     product_id: Optional[str] = Field(default=None, max_length=80)
-    creator_id: str = Field(default='mobile_user', max_length=120)
-    creator_name: str = Field(default='Creator', max_length=80)
-    creator_avatar_url: Optional[str] = Field(default='', max_length=700)
 
-    @field_validator('title', 'store')
+    @field_validator('title', 'store', mode='before')
     @classmethod
     def reject_swagger_defaults(cls, value: str):
-        if value.strip().lower() in {'string', 'test', 'demo'}:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        if cleaned.lower() in {'string', 'test', 'demo'}:
             raise ValueError('Invalid default value. Please provide real data.')
-        return value.strip()
+        return cleaned
 
     @field_validator('currency')
     @classmethod
@@ -38,6 +37,12 @@ class SmartReelCreate(BaseModel):
             raise ValueError('old_price must be greater than or equal to current_price')
         return value
 
+
+class SmartReelCreate(SmartReelFields):
+    video_url: HttpUrl
+    creator_id: str = Field(default='mobile_user', max_length=120)
+    creator_name: str = Field(default='Creator', max_length=80)
+    creator_avatar_url: Optional[str] = Field(default='', max_length=700)
 
 class SmartReelUpdate(BaseModel):
     title: Optional[str] = Field(default=None, min_length=3, max_length=120)
