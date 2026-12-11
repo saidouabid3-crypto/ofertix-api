@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from typing import Any
 
-from importers.impact_prices import present_stored_catalog
+from core.market_config import SUPPORTED_MARKETS, known_market
+from importers.impact_prices import (
+    IMPACT_OFFER_CURRENCY_FIELDS,
+    impact_offer_currency,
+    impact_offer_exclusion_reason,
+    present_stored_catalog,
+    unavailable_stock,
+)
 from utils.market_filter import item_available_for_country, normalize_item_market_fields
 from utils.product_standard import normalize_product
 
@@ -66,6 +74,13 @@ def prepare_public_product(raw: dict[str, Any], market: str) -> dict[str, Any]:
         normalize_item_market_fields(presented, fallback_country=market),
         fallback_country=market,
     )
+    if market in {"es", "us"} or str(source.get("source") or "").strip().lower() in {"impact_api", "impact"}:
+        # Keep all ES/US quotes tied to their explicit original currency.
+        currency = impact_offer_currency(source)
+        if currency is None:
+            for field in IMPACT_OFFER_CURRENCY_FIELDS:
+                item.pop(field, None)
+        item["currency"] = currency
     for key in _PRESERVED_CATALOG_FIELDS:
         if key in source:
             item[key] = source[key]
@@ -77,8 +92,20 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
     store = str(item.get("store") or "").strip().lower()
     if source == "aliexpress" or "aliexpress" in store or store.startswith("ae-"):
         return "blocked_store"
+    if str(item.get("trustStatus") or "").strip().lower() in {"quarantined", "blocked", "rejected", "hidden"}:
+        return "blocked_catalog_trust_status"
+    if item.get("publicVisible") is False:
+        return "publicVisible:false"
     if item.get("isExpired") is True:
         return "expired"
+    if unavailable_stock(item.get("stockAvailability")):
+        return "out_of_stock"
+    issue = impact_offer_exclusion_reason(item, market)
+    if issue:
+        return issue
+
+    if market in {"es", "us"} and impact_offer_currency(item) != SUPPORTED_MARKETS[market]["currency"]:
+        return "missing_or_wrong_market_offer_currency"
 
     if source == "impact_api" and str(item.get("campaignId") or "") == "27940":
         # A partial ProDirect sweep never deletes unseen documents. Do not
@@ -106,7 +133,7 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
         price = float(item.get("newPrice") or item.get("price") or 0)
     except (TypeError, ValueError):
         price = 0
-    if price <= 0:
+    if not isfinite(price) or price <= 0:
         return "missing_price"
     if not item_available_for_country(item, market):
         return "country_mismatch"
@@ -132,6 +159,23 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
 
 def is_usable_public_product(item: dict[str, Any], market: str) -> bool:
     return public_product_exclusion_reason(item, market) is None
+
+
+def alert_price_quote(raw: dict[str, Any], market: str, currency: str = "") -> tuple[float, str] | None:
+    """Resolve a current, eligible catalogue amount; never reuse an alert's old price."""
+    selected = known_market(market)
+    if selected in {None, "other"}:
+        return None
+    declared = impact_offer_currency(raw)
+    if not declared or declared != SUPPORTED_MARKETS[selected]["currency"]:
+        return None
+    requested = str(currency or "").strip().upper()
+    if requested and declared != requested:
+        return None
+    item = prepare_public_product(raw, selected)
+    if not is_usable_public_product(item, selected):
+        return None
+    return float(item.get("newPrice") or item.get("price")), declared
 
 
 def sanitize_public_product(item: dict[str, Any]) -> dict[str, Any]:

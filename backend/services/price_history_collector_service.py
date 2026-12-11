@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Any
 
 from core.firebase import db
+from importers.impact_prices import (
+    impact_campaign_price_quarantined, impact_offer_currency, present_stored_catalog,
+)
 
 logger = logging.getLogger("ofertix.price_history")
 
@@ -25,7 +29,7 @@ class PriceHistoryCollectorService:
     """
     Records real product price snapshots to the Firestore price_history collection.
 
-    Dedupe strategy: deterministic document ID encodes (productId, calendar-day, price).
+    Dedupe strategy: deterministic document ID encodes (productId, calendar-day, currency, price).
     Writing the same product/price/day is idempotent (merge=True updates in place).
     A price change on the same day produces a new document ID automatically.
 
@@ -58,10 +62,19 @@ class PriceHistoryCollectorService:
                 "reason": "missing_product_id", "productId": "", "price": 0.0,
             }
 
+        if impact_campaign_price_quarantined(data.get("campaignId"), pid):
+            return {"recorded": False, "skipped": True, "reason": "merchant_currency_unverified",
+                    "productId": pid, "price": 0.0}
+        currency = impact_offer_currency(data)
+        if currency is None:
+            return {"recorded": False, "skipped": True, "reason": "missing_or_conflicting_offer_currency",
+                    "productId": pid, "price": 0.0}
+        if str(data.get("source") or "").strip().lower() == "impact_api" or pid.startswith("impact_"):
+            data = present_stored_catalog({**data, "id": pid})
         price = _parse_price(
             data.get("newPrice") or data.get("price") or data.get("currentPrice")
         )
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             return {
                 "recorded": False, "skipped": True,
                 "reason": "invalid_price", "productId": pid, "price": price,
@@ -70,8 +83,8 @@ class PriceHistoryCollectorService:
         now = datetime.now(timezone.utc)
         day_key = now.strftime("%Y%m%d")
         price_cents = round(price * 100)
-        # One document per (product, day, price) — changing price same day → new doc.
-        doc_id = f"ph_{pid}_{day_key}_{price_cents}"
+        # One document per (product, day, currency, price) — changing price same day → new doc.
+        doc_id = f"ph_{pid}_{day_key}_{currency}_{price_cents}"
 
         old_price = _parse_price(data.get("oldPrice") or data.get("previousPrice"))
         now_iso = now.isoformat()
@@ -79,7 +92,8 @@ class PriceHistoryCollectorService:
         doc = {
             "productId": pid,
             "price": price,
-            "currency": str(data.get("currency") or "EUR").strip(),
+            "currency": currency,
+            "priceHistoryVersion": 2,
             "name": str(data.get("name") or data.get("fullTitle") or data.get("title") or "")[:200],
             "store": str(data.get("store") or data.get("source") or ""),
             "source": str(data.get("source") or ""),
@@ -94,7 +108,7 @@ class PriceHistoryCollectorService:
             "dayKey": day_key,
             "reason": reason,
         }
-        if old_price > 0:
+        if math.isfinite(old_price) and old_price > 0:
             doc["oldPrice"] = old_price
 
         try:

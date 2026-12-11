@@ -41,26 +41,15 @@ class ProductSearchRequest(BaseModel):
     trustedOnly: bool = False
     sort: str = Field(default="smart", max_length=32)
 
+SEARCH_RELEVANCE_VERSION = 2
+_SEARCH_CACHE_REVISION = "identity-and-currency-v1"
+
 router = APIRouter()
 
 
 def _require_catalog() -> None:
     if db is None:
         raise HTTPException(status_code=503, detail="Catalog is temporarily unavailable")
-
-
-def _cached_product(product_id: str) -> dict | None:
-    """Find one product in the listing already in memory. Does not scan."""
-    from services.listing_snapshot import memory_index, product_page
-
-    pools = [memory_index(), product_page(db)]
-    for pool in pools:
-        if not pool:
-            continue
-        for raw in pool:
-            if str(raw.get("id") or "") == product_id:
-                return raw
-    return None
 
 
 def _stream_products(read_limit: int) -> list[dict]:
@@ -147,19 +136,14 @@ async def _load_public_product(product_id: str, market: str) -> dict | None:
         return sanitize_public_product(item)
 
     try:
-        doc = await asyncio.to_thread(
-            db.collection("products").document(product_id).get
-        )
-        if doc.exists:
-            raw = {"id": doc.id, **(doc.to_dict() or {})}
-            return _prepare(raw)
-    except Exception:
-        pass
-
-    cached = await asyncio.to_thread(_cached_product, product_id)
-    if cached is None:
+        doc = await asyncio.to_thread(db.collection("products").document(product_id).get)
+    except Exception as exc:
+        # A stale shelf can suggest an item, but never reopen a deleted,
+        # withdrawn or uncheckable listing as if it were current.
+        raise HTTPException(status_code=503, detail="Offer is temporarily unavailable") from exc
+    if not doc.exists:
         return None
-    return _prepare(cached)
+    return _prepare({**(doc.to_dict() or {}), "id": doc.id})
 
 
 def _build_products_response(
@@ -327,6 +311,7 @@ async def search_products(payload: ProductSearchRequest):
 
     key = catalog_cache.build_key(
         "search",
+        normalization_version=_SEARCH_CACHE_REVISION,
         country=market,
         q=q.lower() or None,
         category=wanted_category or None,
@@ -381,7 +366,7 @@ async def search_products(payload: ProductSearchRequest):
             if not decision["visible"]:
                 continue
             item["publicRankScore"] = decision["rankScore"]
-            candidates.append(item)
+            candidates.append(sanitize_public_product(item))
 
         # Smart search ranking engine
         smart = rank_search_results(
@@ -401,6 +386,7 @@ async def search_products(payload: ProductSearchRequest):
             "country": market,
             "currency": SUPPORTED_MARKETS[market]["currency"],
             "count": len(smart["ranked_products"]),
+            "relevanceVersion": SEARCH_RELEVANCE_VERSION,
             "products": smart["ranked_products"],
             # New enrichment fields (non-breaking for old Flutter clients)
             "suggestions": smart["suggestions"],

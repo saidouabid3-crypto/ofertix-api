@@ -31,7 +31,13 @@ _ALIASES: dict[str, str] = {
 }
 
 
-def normalize_market(country: str | None) -> str:
-    raw = (country or "es").strip().lower().replace("_", "-")
+def known_market(country: str | None) -> str | None:
+    """Parse an explicit market without turning unknown data into Spain."""
+    raw = str(country or "").strip().lower().replace("_", "-")
     code = _ALIASES.get(raw, raw)
-    return code if code in SUPPORTED_MARKETS else "es"
+    return code if code in SUPPORTED_MARKETS else None
+
+
+def normalize_market(country: str | None) -> str:
+    # Preserve the public route's historical default for request preferences.
+    return known_market(country) or "es"

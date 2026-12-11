@@ -377,6 +377,7 @@ def test_impact_importer_does_not_guess_dhgate_or_spain(monkeypatch):
             "Image Url": "https://cdn.example/chair.jpg",
             "Url": "https://merchant.example/chair",
             "Current Price": "19.99",
+            "Currency": "USD",
         }
     )
     assert product is not None
@@ -392,6 +393,7 @@ def test_impact_importer_does_not_guess_dhgate_or_spain(monkeypatch):
             "Image Url": "https://cdn.example/chair.jpg",
             "Url": "https://merchant.example/chair",
             "Current Price": "19.99",
+            "Currency": "USD",
             "Ships To": "fr,de",
         }
     )
@@ -462,3 +464,18 @@ def test_purge_job_requires_secret_and_exact_phrase(monkeypatch):
 
         hidden = client.get("/api/jobs/purge-catalog/status")
         assert hidden.status_code == 401
+
+
+def test_local_impact_csv_does_not_invent_currency_or_availability(monkeypatch):
+    monkeypatch.setattr("core.image_validator.filter_valid_images_sync", lambda urls, max_images=3: urls)
+    row = {
+        "Sku": "sku-2", "Program Id": "33479", "Name": "Rocking chair",
+        "Image Url": "https://cdn.example/chair.jpg",
+        "Url": "https://merchant.example/chair", "Current Price": "19.99",
+        "Ships To": "US",
+    }
+    assert build_impact_product(row) is None
+    row["Currency"] = "usd"
+    assert build_impact_product(row)["stockAvailability"] == "Unknown"
+    assert build_impact_product({**row, "Stock Availability": "Sold out"}) is None
+    assert build_impact_product({**row, "Program Id": "18359"}) is None
