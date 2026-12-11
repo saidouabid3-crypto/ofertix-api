@@ -29,7 +29,7 @@ PAGE_DOC = "products_page"
 COUPON_DOC = "coupons_page"
 SEARCH_META = "search_meta"
 SEARCH_SHARD = "search_shard_{index}"
-PRODUCT_SNAPSHOT_VERSION = 2
+PRODUCT_SNAPSHOT_VERSION = 3
 
 FRESH_SECONDS = 600
 STALE_SECONDS = 86400
@@ -57,7 +57,9 @@ PRODUCT_FIELDS = (
     "category", "categoryGroup", "categoryName", "categoryPath", "normalizedCategory",
     "categoryConfidence", "categoryReason",
     "status", "visibleToUsers", "isExpired", "active", "isActive", "publicVisible",
-    "countryCode", "country", "availableCountries", "shipsTo", "isExplicitlyGlobal",
+    "countryCode", "country_code", "country", "availableCountries", "available_countries",
+    "shipsTo", "ships_to", "isExplicitlyGlobal", "sellerCountryCode", "seller_country_code",
+    "pickupOnly", "pickup_only",
     "affiliateUrl", "productUrl", "mobileAffiliateUrl",
     "brand", "size", "gtin", "fingerprint",
     "qualityScore", "trustStatus", "qualityFlags", "catalogRankScore",
@@ -233,7 +235,10 @@ def slim_product(raw: dict[str, Any]) -> dict[str, Any]:
             item[key] = _clip(value, 500)
         elif key in {"name", "title", "fullTitle", "store", "brand", "category", "categoryGroup", "categoryName"}:
             item[key] = _clip(value, 180)
-        elif key in {"images", "qualityFlags", "availableCountries", "shipsTo"}:
+        elif key in {"availableCountries", "available_countries", "shipsTo", "ships_to"}:
+            values = value.split(",") if isinstance(value, str) else value
+            item[key] = _as_list(values, 16, 50)
+        elif key in {"images", "qualityFlags"}:
             item[key] = _as_list(value, 8 if key == "images" else 16, 400)
         elif isinstance(value, (str, int, float, bool)) or hasattr(value, "isoformat"):
             item[key] = _clip(value, 400)

@@ -107,3 +107,42 @@ def test_sync_image_filter_does_not_contact_hosts(monkeypatch):
         ["https://cdn.example/a.jpg", "not-a-url", "https://cdn.example/b.jpg"],
         max_images=3,
     ) == ["https://cdn.example/a.jpg", "https://cdn.example/b.jpg"]
+
+
+def test_unknown_missing_or_contradictory_geography_does_not_inherit_the_viewer_market():
+    from services.listing_snapshot import slim_product
+
+    sample = _active_global_product()
+    variants = [
+        {"countryCode": "esx", "country": "esx"},
+        {"countryCode": None, "country": None},
+        {"countryCode": "es", "country_code": "us", "country": "es"},
+        {"countryCode": "global", "country": "global", "isExplicitlyGlobal": True},
+        {"countryCode": "global", "country": "global", "shipsTo": ["ESPAÑA?"]},
+        {"countryCode": "global", "country": "global", "available_countries": ["global"]},
+    ]
+    for props in variants:
+        raw = {**sample, "availableCountries": [], "shipsTo": [], **props}
+        for market in ("es", "us"):
+            assert not is_usable_public_product(prepare_public_product(raw, market), market)
+            assert not is_usable_public_product(prepare_public_product(slim_product(raw), market), market)
+
+
+def test_shipping_only_and_pickup_only_cases_keep_their_destinations_through_snapshot():
+    from services.listing_snapshot import slim_product
+
+    raw = _active_global_product()
+    raw.update(availableCountries=[], shipsTo="usa, invalid")
+    lightweight = slim_product(raw)
+    assert is_usable_public_product(prepare_public_product(lightweight, "us"), "us")
+    assert not is_usable_public_product(prepare_public_product(lightweight, "es"), "es")
+    pickup = {**raw, "countryCode": "es", "country": "es", "seller_country_code": "us",
+              "pickup_only": True}
+    assert not is_usable_public_product(prepare_public_product(slim_product(pickup), "es"), "es")
+
+
+def test_active_label_cannot_override_trust_or_explicit_public_visibility():
+    raw = _active_global_product()
+    for props in ({"trustStatus": "quarantined"}, {"publicVisible": False}):
+        item = prepare_public_product({**raw, **props}, "es")
+        assert not is_usable_public_product(item, "es")

@@ -29,7 +29,6 @@ from services.offer_comparison import canonical_gtin
 from services.public_product_service import (
     is_usable_public_product, prepare_public_product, sanitize_public_product,
 )
-from utils.market_filter import item_available_for_country
 
 logger = logging.getLogger("ofertix.scan")
 
@@ -47,21 +46,6 @@ _TEXT_FIELDS: tuple[str, ...] = ("name", "title", "fullTitle", "brand", "model")
 
 def _read_limit() -> int:
     return 600
-
-
-def _usable(item: dict[str, Any], market: str) -> bool:
-    status = str(item.get("status", "active")).lower()
-    if status not in {"active", "approved", "published"}:
-        return False
-    if item.get("visibleToUsers") is False:
-        return False
-    if not item.get("image") and not item.get("mainImage"):
-        return False
-    if float(item.get("newPrice") or item.get("price") or 0) <= 0:
-        return False
-    if not item_available_for_country(item, market):
-        return False
-    return True
 
 
 def _identifier_match(item: dict[str, Any], code: str) -> bool:
@@ -179,7 +163,7 @@ async def scan_product(request: ScanRequest, http_request: Request) -> Any:
             if impact_offer_exclusion_reason(raw, market):
                 continue
             item = prepare_public_product(raw, market)
-            if not _usable(item, market):
+            if not is_usable_public_product(item, market):
                 continue
 
             fingerprint = item.get("fingerprint") or (

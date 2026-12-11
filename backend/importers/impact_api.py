@@ -1095,38 +1095,44 @@ def _areas_are_target_only(parsed: _RegionParse, target: str) -> bool:
     )
 
 
+def _market_for_catalog(catalog: dict[str, Any], market: MarketDecision) -> MarketDecision | None:
+    """A feed can narrow campaign shipping scope, but never expand it."""
+    parsed = _service_areas(catalog)
+    if parsed is None:
+        return market
+    campaign_codes = _supported([*market.ships_to, *market.available_countries, market.country_code])
+    allowed = set(campaign_codes) if parsed.worldwide else set(parsed.codes)
+    if parsed.eu_wide:
+        allowed.update(_EU_SHIP)
+    destinations = [code for code in campaign_codes if code in allowed]
+    if not destinations:
+        return None
+    single = len(destinations) == 1
+    return _decision(
+        destinations[0] if single else "global",
+        destinations,
+        explicitly_global=not single,
+        allowlisted=market.allowlisted,
+    )
+
+
 def choose_catalogs(
     catalogs: list[dict[str, Any]],
     market: MarketDecision,
     settings: ImpactSettings,
 ) -> list[dict[str, Any]]:
-    """Catalogs whose service area is the target market.
+    """Only choose feeds whose campaign AND feed allow the target market.
 
-    Currency is not a reason to skip a catalog. A USD catalog is imported
-    with currency USD. REVEL publishes a Spain feed and an Italy feed that
-    share CatalogItemIds. The Italy feed must not be fetched, or its page
-    overwrites the Spain documents. A Spain-only feed also suppresses
-    other-country feeds from the same campaign. An empty ServiceAreas list
-    is kept only when the campaign itself ships to the target country.
+    An empty ServiceAreas list inherits the campaign region. Prefer the
+    target-only feed over wider feeds that may share the same catalog IDs.
+    Currency is preserved; it never broadens shipping coverage.
     """
     target = settings.target_country
-    eligible = list(catalogs)
-    has_target_feed = any(
-        (parsed := _service_areas(catalog)) is not None and _areas_are_target_only(parsed, target)
-        for catalog in eligible
-    )
-    ships = _campaign_ships_to_target(market, target)
-    chosen: list[dict[str, Any]] = []
-    for catalog in eligible:
-        parsed = _service_areas(catalog)
-        if parsed is None:
-            if ships:
-                chosen.append(catalog)
-            continue
-        if has_target_feed and not _areas_include_target(parsed, target):
-            continue
-        if _areas_include_target(parsed, target):
-            chosen.append(catalog)
+    chosen = [
+        catalog for catalog in catalogs
+        if (scope := _market_for_catalog(catalog, market)) is not None
+        and _campaign_ships_to_target(scope, target)
+    ]
     chosen.sort(key=lambda catalog: _catalog_rank(catalog, target))
     return chosen
 
@@ -1501,9 +1507,14 @@ def run_impact_import(
                         continue
                     planned.append((campaign, _decision("es", ["es"], explicitly_global=False, allowlisted=True), catalog))
                 else:
-                    planned.append((campaign, market, catalog))
+                    scope = _market_for_catalog(catalog, market)
+                    if scope is not None:
+                        planned.append((campaign, scope, catalog))
 
-        incomplete: set[str] = {cid for cid in opened if cid == PRODIRECT_ES_CAMPAIGN}
+        # A campaign with no eligible feed wasn't scanned. Do not treat it
+        # as authoritative absence or advance the missing-offer counter.
+        planned_campaigns = {clean_text(campaign.get("CampaignId")) for campaign, _, _ in planned}
+        incomplete = (set(opened) - planned_campaigns) | ({PRODIRECT_ES_CAMPAIGN} & set(opened))
         prodirect_seen = 0
         for campaign, market, catalog in order_catalog_work(planned, settings):
             campaign_id = clean_text(campaign.get("CampaignId"))

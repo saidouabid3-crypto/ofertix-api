@@ -51,7 +51,11 @@ def test_known_bad_feed_hidden_even_when_legacy_row_lacks_campaign_field():
 def test_same_price_gate_on_home_listing_search_detail_and_scan(monkeypatch):
     from services import listing_snapshot
 
-    rows = [BAD, EU, US]
+    wrong_storefront = raw(
+        "unknown-storefront", countryCode="esx", country="esx", availableCountries=[],
+    )
+    hidden = raw("quarantined-active", trustStatus="quarantined")
+    rows = [BAD, EU, US, wrong_storefront, hidden]
     monkeypatch.setattr(listing_snapshot, "feed_window", lambda _: rows)
     monkeypatch.setattr(listing_snapshot, "memory_index", lambda: None)
     monkeypatch.setattr(listing_snapshot, "search_index", lambda _: rows)

@@ -151,8 +151,6 @@ def normalize_product(item: dict[str, Any], *, fallback_country: str = 'global')
     country = _text(item.get('countryCode') or item.get('country') or fallback_country, 'global').lower()
     available = [x.lower() for x in _list(item.get('availableCountries'))]
     ships = [x.lower() for x in _list(item.get('shipsTo'))]
-    if country == 'global' and not available and not ships:
-        available = SUPPORTED_COUNTRIES
 
     deal, trust, quality, _formula_verdict = score_product({
         **item,

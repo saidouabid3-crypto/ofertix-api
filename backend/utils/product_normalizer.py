@@ -1,4 +1,5 @@
 import hashlib
+import math
 import re
 from typing import Any
 
@@ -19,16 +20,19 @@ def clean_text(value: Any, default: str = '') -> str:
 def clean_price(value: Any, default: float = 0.0) -> float:
     if value is None:
         return default
+    if isinstance(value, bool):
+        return default
     if isinstance(value, (int, float)):
-        return float(value)
+        return float(value) if math.isfinite(value) else default
     raw = str(value).replace('€', '').replace('$', '').replace('EUR', '').replace('USD', '').strip()
     if ',' in raw and '.' in raw:
         raw = raw.replace('.', '').replace(',', '.')
     elif ',' in raw:
         raw = raw.replace(',', '.')
     try:
-        return float(raw)
-    except Exception:
+        number = float(raw)
+        return number if math.isfinite(number) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

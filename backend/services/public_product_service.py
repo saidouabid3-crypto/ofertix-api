@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from typing import Any
 
 from importers.impact_prices import (
@@ -92,6 +93,10 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
     store = str(item.get("store") or "").strip().lower()
     if source == "aliexpress" or "aliexpress" in store or store.startswith("ae-"):
         return "blocked_store"
+    if str(item.get("trustStatus") or "").strip().lower() in {"quarantined", "blocked", "rejected", "hidden"}:
+        return "blocked_catalog_trust_status"
+    if item.get("publicVisible") is False:
+        return "publicVisible:false"
     if item.get("isExpired") is True:
         return "expired"
     issue = impact_offer_exclusion_reason(item, market)
@@ -124,7 +129,7 @@ def public_product_exclusion_reason(item: dict[str, Any], market: str) -> str | 
         price = float(item.get("newPrice") or item.get("price") or 0)
     except (TypeError, ValueError):
         price = 0
-    if price <= 0:
+    if not isfinite(price) or price <= 0:
         return "missing_price"
     if not item_available_for_country(item, market):
         return "country_mismatch"

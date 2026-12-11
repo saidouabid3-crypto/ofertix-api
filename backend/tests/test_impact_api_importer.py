@@ -2396,3 +2396,22 @@ def test_currency_quarantined_campaign_is_not_read_or_expired():
     assert result["counts"]["expired"] == 0
     assert store.docs[("products", old_id)] == old
     assert not any(path in {"/Catalogs", "/Catalogs/77/Items"} for path, _ in api.calls)
+
+
+def test_worldwide_campaign_spain_feed_cannot_escape_spain():
+    api = _Api(
+        campaigns=[{"CampaignId": "1", "CampaignName": "Worldwide merchant",
+                    "ShippingRegions": ["WORLDWIDE"]}],
+        catalogs=[{"Id": "spain", "CampaignId": "1", "Currency": "EUR",
+                   "ServiceAreas": ["SPAIN"]}],
+        items={"spain": [_item(1, CampaignId="1", CatalogId="spain", CatalogItemId="ES-ONLY")]},
+    )
+    store = _Store()
+    result = _run(api, store)
+    offer = _products(store)["impact_1_ES-ONLY"]
+    assert result["counts"]["imported"] == 1
+    assert offer["countryCode"] == "es"
+    assert offer["availableCountries"] == offer["shipsTo"] == ["es"]
+    assert item_available_for_country(offer, "es")
+    assert not item_available_for_country(offer, "fr")
+    assert not item_available_for_country(offer, "us")
