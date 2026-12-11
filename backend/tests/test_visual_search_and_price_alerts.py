@@ -302,7 +302,7 @@ def _alert_doc(doc_id, **extra):
     return Doc()
 
 
-def test_checker_triggers_on_target_and_records_without_onesignal(monkeypatch):
+def test_checker_sends_fcm_only_to_alert_owner_and_records_success(monkeypatch):
     monkeypatch.setattr("services.price_alert_checker_service.db", object())
     service = PriceAlertCheckerService()
     doc = _alert_doc("a1", targetPrice=80, currentPrice=99, baselinePrice=99)
@@ -318,7 +318,8 @@ def test_checker_triggers_on_target_and_records_without_onesignal(monkeypatch):
         return True
 
     async def fcm(**kwargs):
-        return 0
+        assert kwargs["recipient_uid"] == "user-1"
+        return 1
 
     monkeypatch.setattr(service, "_resolve_latest_price", latest)
     monkeypatch.setattr(service, "_write_notification_record", write)
@@ -333,7 +334,9 @@ def test_checker_triggers_on_target_and_records_without_onesignal(monkeypatch):
 
     result = asyncio.run(service.run())
     assert result["triggered"] == 1
-    assert result["push"]["provider"] == "record_only"
+    assert result["push"]["provider"] == "fcm"
+    assert result["push"]["sent"] == 1
+    assert recorded["push_sent"] is True
     assert result["push"]["recorded"] == 1
     assert doc.data["triggered"] is True
     assert recorded["target_price"] == 80

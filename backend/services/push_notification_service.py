@@ -4,6 +4,7 @@ import asyncio
 import logging
 
 from core.firebase import db
+from services.device_push_service import token_is_bound_to
 
 logger = logging.getLogger("ofertix.push")
 
@@ -70,53 +71,38 @@ class PushNotificationService:
     async def notify_price_drop(
         self,
         *,
+        recipient_uid: str,
         product_id: str,
         product_name: str,
         old_price: float,
         new_price: float,
         currency: str,
     ) -> int:
+        uid = recipient_uid.strip()
+        if not uid:
+            return 0
         try:
-            user_ids = await asyncio.to_thread(self._collect_interested_users, product_id)
+            profile = await asyncio.to_thread(self._user_profile, uid)
         except Exception as exc:
-            logger.warning("notify_price_drop: failed to collect users: %s", exc)
+            logger.debug("notify_price_drop: could not read profile: %s", type(exc).__name__)
             return 0
 
-        if not user_ids:
-            return 0
-
+        lang = profile["language"]
+        title = _TITLE.get(lang, _TITLE["en"])
+        body = _BODY.get(lang, _BODY["en"]).format(
+            name=product_name, new=new_price, currency=currency,
+        )
+        data = {
+            "type": "price_drop",
+            "productId": product_id,
+            "oldPrice": str(old_price),
+            "newPrice": str(new_price),
+            "currency": currency,
+        }
         sent = 0
-        for uid in user_ids:
-            try:
-                profile = await asyncio.to_thread(self._user_profile, uid)
-            except Exception as exc:
-                logger.debug("notify_price_drop: could not read profile: %s", exc)
-                continue
-
-            lang = profile["language"]
-            tokens = profile["tokens"]
-            if not tokens:
-                continue
-
-            title = _TITLE.get(lang, _TITLE["en"])
-            body = _BODY.get(lang, _BODY["en"]).format(
-                name=product_name,
-                new=new_price,
-                currency=currency,
-            )
-            data = {
-                "type": "price_drop",
-                "productId": product_id,
-                "oldPrice": str(old_price),
-                "newPrice": str(new_price),
-                "currency": currency,
-            }
-
-            for token in tokens:
-                ok = await asyncio.to_thread(self._send_fcm, token, title, body, data)
-                if ok:
-                    sent += 1
-
+        for token in profile["tokens"]:
+            if await asyncio.to_thread(self._send_to_bound_device, uid, token, title, body, data):
+                sent += 1
         return sent
 
     def notify_new_message_sync(
@@ -184,7 +170,7 @@ class PushNotificationService:
         sent_any = False
         for token in tokens:
             try:
-                if self._send_fcm(token, title, body, data):
+                if self._send_to_bound_device(receiver_id, token, title, body, data):
                     sent_any = True
             except Exception as exc:
                 logger.debug("notify_new_message: send failed: %s", type(exc).__name__)
@@ -196,28 +182,16 @@ class PushNotificationService:
         )
         return status
 
-    def _collect_interested_users(self, product_id: str) -> set[str]:
-        users: set[str] = set()
-        for collection, field in (
-            ("favorites", "productId"),
-            ("watchlist", "productId"),
-            ("price_alerts", "productId"),
-        ):
-            try:
-                docs = (
-                    db.collection(collection)
-                    .where(field, "==", product_id)
-                    .limit(200)
-                    .stream()
-                )
-                for doc in docs:
-                    d = doc.to_dict() or {}
-                    uid = d.get("userId") or d.get("uid")
-                    if uid:
-                        users.add(str(uid))
-            except Exception:
-                continue
-        return users
+    def _send_to_bound_device(
+        self, uid: str, token: str, title: str, body: str, data: dict[str, str],
+    ) -> bool:
+        try:
+            if not token_is_bound_to(db, token, uid):
+                return False
+        except Exception as exc:
+            logger.debug("FCM binding lookup failed: %s", type(exc).__name__)
+            return False
+        return self._send_fcm(token, title, body, {**data, "recipientUid": uid})
 
     def _user_profile(self, uid: str) -> dict:
         tokens: list[str] = []

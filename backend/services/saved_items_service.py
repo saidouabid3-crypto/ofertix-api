@@ -96,19 +96,3 @@ def save_watchlist(uid: str, product_id: str) -> dict[str, Any]:
 
 def delete_watchlist(uid: str, product_id: str) -> dict[str, Any]:
     return _remove("watchlist", uid, product_id)
-
-
-def save_fcm_token(uid: str, token: str, platform: str) -> dict[str, Any]:
-    database = _require_db()
-    clean = token.strip()
-    if len(clean) < 10 or len(clean) > 4096:
-        raise HTTPException(status_code=400, detail="Invalid device token")
-    database.collection("users").document(uid).set(
-        {
-            "fcmToken": clean,
-            "fcmTokenUpdatedAt": datetime.now(timezone.utc).isoformat(),
-            "platform": platform[:20],
-        },
-        merge=True,
-    )
-    return {"ok": True}

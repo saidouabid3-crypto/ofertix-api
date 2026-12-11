@@ -96,15 +96,15 @@ class PriceAlertCheckerService:
             "skipped": skipped,
             "errors": errors,
             "push": {
-                "provider": self._push_provider(),
+                "provider": self._push_provider(fcm_sent=push_sent > 0),
                 "sent": push_sent,
                 "recorded": recorded,
             },
         }
 
     @staticmethod
-    def _push_provider() -> str:
-        return "onesignal" if onesignal_service.is_configured() else "record_only"
+    def _push_provider(*, fcm_sent: bool = False) -> str:
+        return "onesignal" if onesignal_service.is_configured() else ("fcm" if fcm_sent else "record_only")
 
     # ── Firestore helpers ──────────────────────────────────────────────────────
 
@@ -210,13 +210,14 @@ class PriceAlertCheckerService:
                 )
             else:
                 # Keep the existing FCM path until OneSignal is configured.
-                await push_notification_service.notify_price_drop(
+                push_sent = (await push_notification_service.notify_price_drop(
+                    recipient_uid=user_id,
                     product_id=product_id,
                     product_name=product_name,
                     old_price=stored_price or latest_price,
                     new_price=latest_price,
                     currency=currency,
-                )
+                )) > 0
 
             recorded = await self._write_notification_record(
                 user_id=user_id,
@@ -343,7 +344,7 @@ class PriceAlertCheckerService:
 
         product_name = str(data.get("productName") or data.get("name") or "")
         product_id = str(data.get("productId") or "")
-        provider = "onesignal" if onesignal_service.is_configured() else "record_only"
+        provider = self._push_provider(fcm_sent=push_sent)
 
         record: dict[str, Any] = {
             "userId": user_id,
